@@ -42,7 +42,22 @@ python tools\preview_ui.py --audit    # 對比度檢查，未達 WCAG AA 會回�
 
 ### 1. 安裝 Python 與專案依賴
 
-以下步驟以 **Python 3.12 64-bit** 為基準（開發測試使用的版本）。安裝 Python 時包含 Tcl/Tk 與 Python Launcher。下載／解壓本專案後，在專案根目錄開啟 PowerShell：
+以下步驟以 **Python 3.12 64-bit** 為基準（開發測試使用的版本）。下載／解壓本專案後，在專案根目錄開啟 PowerShell。
+
+**推薦：用 uv 安裝（新機不需事先安裝 Python）**
+
+```powershell
+winget install --id astral-sh.uv -e       # 如未裝 uv；亦可改用官方安裝方式
+uv python install 3.12                    # uv 下載的 CPython 已內建 Tcl/Tk
+uv venv --python 3.12                     # 建立 .venv
+uv pip install -r requirements.txt
+```
+
+`uv python install` 取得的獨立 CPython 已包含 tkinter／Tcl/Tk，新機不須先自行安裝 Python 或 Python Launcher。產生的 `.venv` 是標準虛擬環境，本文件其餘的 `.\.venv\Scripts\python.exe` 指令照用。
+
+**替代：用系統 Python 與 pip**
+
+安裝 Python 時請包含 Tcl/Tk 與 Python Launcher：
 
 ```powershell
 py -3.12 -m venv .venv
@@ -50,11 +65,19 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
+開發／測試另需 `.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt`（uv 亦可：`uv pip install -r requirements-dev.txt`）。
+
 依賴包含 `tkinterdnd2`、`psutil`、`openai`、`httpx`（`requirements.txt` 記錄實際測試版本與相容性依據）。模型與外部執行檔需另行準備。
 
-macOS／Linux 先使用 Python 3.12 的原始碼流程。macOS 需要 Tcl/Tk（Homebrew Python 通常已附）；Ubuntu 需要 `python3-tk`。建立虛擬環境後使用相同的 `pip install -r requirements.txt`，再把 `llama-server`、`whisper-cli`、`ffmpeg` 與 `ffprobe` 的完整路徑填入介面；留空的 FFmpeg 工具會從 PATH 尋找。
+安裝後可先驗證環境：
 
-`llama-server`（llama.cpp）與 `whisper-cli`（whisper.cpp）都可以使用 Vulkan build，這兩者是各自的推論 backend。macOS 通常由 MoltenVK 將 Vulkan 轉接到 Metal，Linux 可使用原生 Vulkan；目前仍需按工具、作業系統與 GPU 實機驗收。FFmpeg／ffprobe 只負責影音預處理，自己的解碼 hwaccel 不等於 llama.cpp 或 whisper.cpp 已啟用 Vulkan。
+```powershell
+.\.venv\Scripts\python.exe -c "import tkinter, tkinterdnd2, psutil, openai, httpx; print('deps OK')"
+```
+
+macOS／Linux 同樣適用 uv 流程；用系統 Python 時 macOS 需要 Tcl/Tk（Homebrew Python 通常已附），Ubuntu 需要 `python3-tk`。建立虛擬環境後使用相同的 `pip install -r requirements.txt`，再把 `llama-server`、`whisper-cli`、`ffmpeg` 與 `ffprobe` 的完整路徑填入介面；留空的 FFmpeg 工具會從 PATH 尋找。
+
+`llama-server`（llama.cpp）與 `whisper-cli`（whisper.cpp）都可以使用 Vulkan build，這兩者是各自的推論 backend（Windows 上 whisper.cpp 的 Vulkan 版需自行編譯，見步驟 2）。macOS 通常由 MoltenVK 將 Vulkan 轉接到 Metal，Linux 可使用原生 Vulkan；目前仍需按工具、作業系統與 GPU 實機驗收。FFmpeg／ffprobe 只負責影音預處理，自己的解碼 hwaccel 不等於 llama.cpp 或 whisper.cpp 已啟用 Vulkan。
 
 ### 2. 準備外部工具
 
@@ -62,22 +85,55 @@ macOS／Linux 先使用 Python 3.12 的原始碼流程。macOS 需要 Tcl/Tk（H
 | --- | --- | --- |
 | `llama-server.exe` | [llama.cpp Releases](https://github.com/ggml-org/llama.cpp/releases) | 載入文字 GGUF 模型並提供翻譯 API |
 | `whisper-cli.exe` | [whisper.cpp Releases](https://github.com/ggml-org/whisper.cpp/releases) | 載入 Whisper GGML 模型並轉錄 |
-| `ffmpeg.exe`、`ffprobe.exe` | [FFmpeg 下載頁](https://ffmpeg.org/download.html)的 Windows builds | 音訊預處理與長音訊時長探測 |
+| `ffmpeg.exe`、`ffprobe.exe` | [FFmpeg 下載頁](https://ffmpeg.org/download.html)的 Windows builds 或 [BtbN builds](https://github.com/BtbN/FFmpeg-Builds/releases) | 音訊預處理與長音訊時長探測 |
 
-llama.cpp 與 whisper.cpp 請分別選擇配合電腦與 GPU 的執行版本，保留下載套件內的 DLL／共享庫。FFmpeg 的 `bin` 目錄可加入 PATH，重新開啟 PowerShell 後確認：
+三個工具的 Windows 選擇：
+
+- **llama.cpp**：NVIDIA 用 `llama-*-bin-win-cuda-*-x64.zip`（另需搭配同建置的 `cudart-*` 套件）；Intel／AMD GPU 用 **`llama-b*-bin-win-vulkan-x64.zip`**；純 CPU 用 `llama-b*-bin-win-cpu-x64.zip`。llama.cpp 的每個建置都以 `bXXXX` 命名並標記為 pre-release，Releases 頁面需要展開／搜尋才見到——在 Releases 頁搜尋 `vulkan` 最快。解壓後請保留套件內的全部 DLL。
+- **whisper.cpp**：官方 Windows binary **只有 CPU（`whisper-blas-bin-x64.zip`）與 CUDA** 版本，**沒有 Vulkan binary**。想在 Intel／AMD GPU 上加速轉錄，必須自行編譯（見下方「自行編譯 whisper.cpp（Windows Vulkan，選用）」）；只求可用就先取 CPU+BLAS 版本，之後可隨時換。
+- **FFmpeg**：BtbN 或 gyan.dev 的 release build 均可；解壓後 `bin` 目錄內同時有 `ffmpeg.exe` 與 `ffprobe.exe`。
+
+FFmpeg 的 `bin` 目錄可加入 PATH，重新開啟 PowerShell 後確認：
 
 ```powershell
 ffmpeg -version
 ffprobe -version
 ```
 
+llama-server 解壓後可即時確認 GPU 是否被偵測到（應列出 `Vulkan0: ...` 一類裝置；沒有 Vulkan 裝置代表要用 CPU 或改裝 GPU 驅動）：
+
+```powershell
+C:\AI\llama.cpp\bin\llama-server.exe --list-devices
+```
+
+#### 自行編譯 whisper.cpp（Windows Vulkan，選用）
+
+前置工具：Visual Studio 2022 Build Tools（C++ workload）、CMake、Vulkan SDK，全部可一次裝好（VS Build Tools 與 Vulkan SDK 會彈 UAC，需要撳「是」；合共約 4–6 GB）：
+
+```powershell
+winget install --id Microsoft.VisualStudio.2022.BuildTools -e --accept-package-agreements --accept-source-agreements --override "--quiet --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+winget install --id KhronosGroup.VulkanSDK -e
+uv tool install cmake                      # 或 winget install Kitware.CMake
+```
+
+然後 clone 並編譯。在安裝 Vulkan SDK 前就已開啟的 shell 讀不到新的 `VULKAN_SDK` 環境變數，以下指令已包含手動指定；`-j` 後的數字改為自己的 CPU 執行緒數（例如 16）：
+
+```powershell
+git clone --depth 1 https://github.com/ggml-org/whisper.cpp C:\AI\whisper.cpp
+$env:VULKAN_SDK = (Get-ChildItem C:\VulkanSDK -Directory | Sort-Object Name -Descending | Select-Object -First 1).FullName
+uvx cmake -S C:\AI\whisper.cpp -B C:\AI\whisper.cpp\build -G "Visual Studio 17 2022" -A x64 -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release
+uvx cmake --build C:\AI\whisper.cpp\build --config Release -j 16
+```
+
+產出在 `C:\AI\whisper.cpp\build\bin\Release\whisper-cli.exe`。首次執行時日誌應顯示 `ggml_vulkan: Found N Vulkan devices` 與 `using Vulkan0 backend`，即代表 GPU backend 已生效。
+
 本程式另有可選的 **DFlash** 加速設定；首次設定先關閉。啟用時需使用支援本程式 `--spec-type draft-dflash` 等參數的 llama-server 與相容 draft 模型，不能假設任何下載版都支援。
 
 ### 3. 設定工具與文字模型路徑
 
-程式會在使用者資料目錄尋找工具與模型；未設定時不再使用作者機器的固定路徑。最簡單的方式是在「伺服器設定」選擇模型目錄與 `llama-server`，再在「語音轉錄」選擇 `whisper-cli`、FFmpeg、ffprobe。也可在 `config.json` 的 `paths` 區段填入自己的路徑，例如：
+程式會在使用者資料目錄尋找工具與模型；未設定時不再使用作者機器的固定路徑。最簡單的方式是在「伺服器設定」選擇模型目錄與 `llama-server`，再在「語音轉錄」選擇 `whisper-cli`、FFmpeg、ffprobe。也可在 `config.json` 的 `paths` 與 `whisper` 區段填入自己的路徑，例如：
 
-沒有既有設定的首次啟動會自動開啟「設定精靈」；日後可在「伺服器設定」按同名按鈕重新開啟。
+沒有既有設定的首次啟動會自動開啟「設定精靈」；日後可在「伺服器設定」按同名按鈕重新開啟。（`config.json` 一經存在——包括手動建立——首次啟動便不會再彈精靈。）
 
 ```json
 {
@@ -88,11 +144,15 @@ ffprobe -version
     "server_exe": "C:\\AI\\llama.cpp\\bin\\llama-server.exe",
     "ffmpeg": "C:\\AI\\ffmpeg\\bin\\ffmpeg.exe",
     "ffprobe": "C:\\AI\\ffmpeg\\bin\\ffprobe.exe"
+  },
+  "whisper": {
+    "cli_path": "C:\\AI\\whisper.cpp\\build\\bin\\Release\\whisper-cli.exe",
+    "model_dir": "C:\\AI\\models\\whisper"
   }
 }
 ```
 
-把文字模型的 `.gguf` 放入 `model_dir`，或啟動後在「伺服器設定」按「新增」選取模型。LLM 的 GGUF 與 Whisper 的 GGML `.bin` 是兩種不同模型，不能互換。
+把文字模型的 `.gguf` 放入 `model_dir`——程式啟動時會自動掃描並註冊；Whisper 模型則在「語音轉錄」按 **Scan** 註冊。LLM 的 GGUF 與 Whisper 的 GGML `.bin` 是兩種不同模型，不能互換。
 
 ### 4. 下載日文 Whisper 推薦模型
 
@@ -103,6 +163,8 @@ ffprobe -version
 ```powershell
 New-Item -ItemType Directory -Force .\models\whisper
 curl.exe -L --fail --output .\models\whisper\ggml-kotoba-whisper-v2.0.bin https://huggingface.co/kotoba-tech/kotoba-whisper-v2.0-ggml/resolve/main/ggml-kotoba-whisper-v2.0.bin
+# 或選用較細的 q5_0 量化版（約 0.5 GB）：
+# curl.exe -L --fail --output .\models\whisper\ggml-kotoba-whisper-v2.0-q5_0.bin https://huggingface.co/kotoba-tech/kotoba-whisper-v2.0-ggml/resolve/main/ggml-kotoba-whisper-v2.0-q5_0.bin
 ```
 
 官方亦提供 `ggml-kotoba-whisper-v2.0-q5_0.bin` 量化版本，可按需要選用。兩個檔案都在同一個[官方模型頁](https://huggingface.co/kotoba-tech/kotoba-whisper-v2.0-ggml/tree/main)。請選 GGML `.bin`，不要把原始 Transformers 權重放進模型清單。
@@ -124,7 +186,7 @@ curl.exe -L --fail --output .\models\whisper\ggml-kotoba-whisper-v2.0.bin https:
 
 「語音轉錄」的 FFmpeg 與 ffprobe 欄位支援完整路徑及檢查；留空代表使用 PATH。這兩個欄位與工作台共用同一個轉錄器，修改後下一次工作即生效。
 
-日後可繼續用上述 Python 指令啟動，不需啟用虛擬環境。`start.bat` 使用 PATH 中的 `python`，不會自動選 `.venv`，而且只檢查 `psutil`；使用該捷徑前，請確保同一個 Python 已安裝完整 `requirements.txt`。
+日後可繼續用上述 Python 指令啟動，不需啟用虛擬環境。`start.bat` 會優先使用專案內的 `.venv\Scripts\python.exe`，不存在時才退回 PATH 中的 `python`；啟動前會檢查依賴，缺少時嘗試自動安裝（有 uv 用 `uv pip`，否則用 `pip`）。
 
 ## 使用教學
 

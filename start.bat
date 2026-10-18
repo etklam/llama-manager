@@ -5,23 +5,48 @@ echo   llama.cpp Manager
 echo ========================================
 echo.
 
-REM 檢查 Python
-python --version >nul 2>&1
-if errorlevel 1 (
-    echo [ERROR] 未找到 Python，請先安裝 Python 3.7+
-    pause
-    exit /b 1
-)
+REM Prefer the project's .venv; fall back to python on PATH
+set "PYTHON=%~dp0.venv\Scripts\python.exe"
+if not exist "%PYTHON%" set "PYTHON=python"
 
-echo [INFO] 檢查依賴...
-python -c "import psutil" >nul 2>&1
-if errorlevel 1 (
-    echo [INFO] 安裝依賴中...
-    pip install -r requirements.txt
-)
+"%PYTHON%" --version >nul 2>&1
+if errorlevel 1 goto no_python
 
+echo [INFO] Using Python: %PYTHON%
+echo [INFO] Checking dependencies...
+"%PYTHON%" -c "import psutil, tkinterdnd2, openai, httpx" >nul 2>&1
+if not errorlevel 1 goto launch
+
+echo [INFO] Missing dependencies, trying to install...
+where uv >nul 2>&1
+if errorlevel 1 goto install_with_pip
+
+uv pip install --python "%PYTHON%" -r requirements.txt
+if errorlevel 1 goto install_failed
+goto launch
+
+:install_with_pip
+"%PYTHON%" -m pip install -r requirements.txt
+if errorlevel 1 goto install_failed
+goto launch
+
+:no_python
+echo [ERROR] No usable Python found.
+echo         Install it first (see README), recommended:
+echo           uv python install 3.12
+echo           uv venv --python 3.12
+echo           uv pip install -r requirements.txt
+pause
+exit /b 1
+
+:install_failed
+echo [ERROR] Dependency installation failed. See README.
+pause
+exit /b 1
+
+:launch
 echo.
-echo [INFO] 啟動 llama.cpp Manager...
-python llama_manager.py
+echo [INFO] Starting llama.cpp Manager...
+"%PYTHON%" llama_manager.py
 
 pause
