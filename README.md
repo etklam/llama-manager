@@ -11,7 +11,7 @@
 | 工作台 | 啟停模型伺服器；執行「轉錄 → 翻譯」管線，分開顯示待處理／已完成 |
 | 伺服器設定 | 選擇 GGUF 模型、設定 GPU／上下文／並行槽、啟停 llama-server |
 | 字幕翻譯 | 將 `.srt`／`.txt` 翻譯成指定語言，支援批次、單步／兩步及 SRT 全文理解模式 |
-| 語音轉錄 | 使用 whisper.cpp 將音訊／影片轉成 SRT，支援長音訊分段 |
+| 語音轉錄 | 本機影音轉 SRT；貼網址以 yt-dlp 只下載音訊，再生成 TXT 逐字稿及 SRT，支援長音訊分段 |
 | 漫畫 OCR／翻譯（Beta） | 批量圖片 → GLM-OCR 候選模型 → 本地 Vulkan 文字模型；校正、checkpoint、取消／續跑與雙語文字 |
 
 只做語音轉錄不需要啟動 llama-server；字幕翻譯需要 LLM 伺服器；媒體管線需要兩者。
@@ -67,12 +67,12 @@ py -3.12 -m venv .venv
 
 開發／測試另需 `.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt`（uv 亦可：`uv pip install -r requirements-dev.txt`）。
 
-依賴包含 `tkinterdnd2`、`psutil`、`openai`、`httpx`（`requirements.txt` 記錄實際測試版本與相容性依據）。模型與外部執行檔需另行準備。
+依賴包含 `tkinterdnd2`、`psutil`、`openai`、`httpx`、`yt-dlp[default]`（`requirements.txt` 記錄相容性依據）。模型與外部執行檔需另行準備。
 
 安裝後可先驗證環境：
 
 ```powershell
-.\.venv\Scripts\python.exe -c "import tkinter, tkinterdnd2, psutil, openai, httpx; print('deps OK')"
+.\.venv\Scripts\python.exe -c "import tkinter, tkinterdnd2, psutil, openai, httpx, yt_dlp, yt_dlp_ejs; print('deps OK')"
 ```
 
 macOS／Linux 同樣適用 uv 流程；用系統 Python 時 macOS 需要 Tcl/Tk（Homebrew Python 通常已附），Ubuntu 需要 `python3-tk`。建立虛擬環境後使用相同的 `pip install -r requirements.txt`，再把 `llama-server`、`whisper-cli`、`ffmpeg` 與 `ffprobe` 的完整路徑填入介面；留空的 FFmpeg 工具會從 PATH 尋找。
@@ -230,6 +230,20 @@ movie_Traditional Chinese.srt   # 繁體中文翻譯
 4. 程式以 FFmpeg 轉成 16kHz 單聲道 WAV，再交給 whisper-cli 產生同名 SRT；完成後也會加入「字幕翻譯」檔案清單。
 
 這個流程不需要 llama-server。短檔案可先單次轉錄確認結果；超過 30 分鐘的檔案勾選分段後，會獨立轉錄各段並合併時間軸。
+
+### 網址 → 純音訊 → 逐字稿（yt-dlp）
+
+1. 更新專案依賴：`uv pip install -r requirements.txt`，或 `.\.venv\Scripts\python.exe -m pip install -r requirements.txt`。yt-dlp 已整合為 Python 依賴，毋須另選 `yt-dlp.exe`。
+2. YouTube 完整支援另需 JavaScript runtime。Windows 可執行 `winget install --id DenoLand.Deno -e`，安裝後重新啟動本程式；已有 Node.js 亦可，程式會自動嘗試 PATH 中的 Deno／Node。詳見 [yt-dlp 官方 EJS 說明](https://github.com/yt-dlp/yt-dlp/wiki/EJS)。
+3. 到「語音轉錄」，先設定 `whisper-cli`、Whisper 模型、來源語言及 FFmpeg。無需啟動 llama-server。
+4. 在「網址 → 逐字稿（yt-dlp）」每行貼入一個影片網址，選「輸出資料夾」，按 **下載音訊並轉錄**。可一次加入多個網址；重複網址自動略過。
+5. 每個網址會保留原始音訊（例如 `.m4a`、`.webm`、`.opus`）、UTF-8 `.txt` 逐字稿及有時間軸的 `.srt`。檔名包含標題與來源 ID。已下載音訊會加入本機影音清單，SRT 會加入字幕翻譯清單。
+
+下載格式固定為 `bestaudio[vcodec=none]`，只下載獨立音訊串流；來源沒有純音訊格式便回報失敗，不會下載包含畫面的影片後再抽音訊。保留來源音訊格式，避免額外轉成 MP3；現有 FFmpeg 流程會在轉錄時暫時轉為 16 kHz 單聲道 WAV。
+
+支援單一影片網址（包括帶播放清單參數的單片網址）；暫不支援整份播放清單及尚未結束的直播。某網址失敗會繼續下一個，結束狀態會顯示失敗數目及日誌。**停止** 同時取消下載／轉錄；下載中的網路請求需等待返回或逾時。完整音訊會保留，`.part` 檔可供下次續傳。勾選 **略過已有 SRT 的檔案** 後，重跑會重用音訊及字幕，並生成 TXT。
+
+網站改動可能需要更新 yt-dlp：`uv pip install --upgrade "yt-dlp[default]"`。需要登入或受地區限制的來源會顯示 yt-dlp 錯誤；目前介面未提供 cookies 匯入。
 
 ### 只翻譯已有字幕
 
@@ -507,3 +521,7 @@ MIT License
 ---
 
 *Created with ❤️ by Claude Code*
+
+### OpenCode 翻譯後端
+
+字幕翻譯及 Pipeline 可選用 OpenCode CLI。每個檔案會開一個 session，由 OpenCode 讀取來源副本、翻譯及寫出候選結果；App 驗證後才保存正式譯檔。設定 CLI 執行檔及模型即可，無需啟動 HTTP server。使用方式見 [OpenCode 翻譯指南](docs/opencode-translation.md)。

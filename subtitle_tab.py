@@ -13,6 +13,9 @@ from typing import List, Optional
 from utils.atomic_io import CommitGate, atomic_write_text
 from utils.srt_parser import parse_srt_from_file, generate_srt_from_list, output_path_for
 from translation.local_llm_translator import LocalLLMTranslator
+from translation.translator_factory import create_translator
+from translation.opencode_session import OpenCodeFileTranslator
+from translation.transport import FatalProviderError
 from translation.preflight import plan_for_target
 
 from constants import SUPPORTED_SUBTITLE, TARGET_LANGUAGES, SOURCE_LANGUAGES
@@ -30,7 +33,7 @@ from config_helpers import (
     context_mode_from_label,
 )
 from llm_target import (
-    MODE_LOCAL, MODE_REMOTE,
+    MODE_LOCAL, MODE_REMOTE, MODE_OPENCODE,
     active_profile, current_mode, list_profiles, resolve_llm_target,
     set_active_profile, set_mode,
 )
@@ -40,6 +43,7 @@ from file_listbox import FileListbox
 LLM_MODE_LABELS = {
     MODE_LOCAL: '本地 llama-server',
     MODE_REMOTE: '遠端 API',
+    MODE_OPENCODE: 'OpenCode',
 }
 LLM_MODE_FROM_LABEL = {label: mode for mode, label in LLM_MODE_LABELS.items()}
 
@@ -119,7 +123,7 @@ class SubtitleTranslationTab(LogMixin, ttk.Frame):
         the next run replaces it.
         """
         config = self._build_translation_config()
-        previous, self._translator = self._translator, LocalLLMTranslator(config)
+        previous, self._translator = self._translator, create_translator(config, local_factory=LocalLLMTranslator)
         if previous is not None:
             previous.close()
 
@@ -171,10 +175,17 @@ class SubtitleTranslationTab(LogMixin, ttk.Frame):
         heading = ttk.Frame(self, style="Canvas.TFrame")
         heading.grid(row=0, column=0, sticky="ew",
                      padx=SPACE["page"], pady=(SPACE["section"], SPACE["loose"]))
-        ttk.Label(heading, text="字幕翻譯", style="Display.TLabel").pack(anchor="w")
-        ttk.Label(heading, text="批次翻譯 SRT 與 TXT；輸出只在整檔成功後才寫入。",
-                  style="CanvasMuted.TLabel").pack(anchor="w",
-                                                   pady=(SPACE["hair"], 0))
+        heading.columnconfigure(0, weight=1)
+        ttk.Label(heading, text="字幕翻譯", style="Display.TLabel").grid(
+            row=0, column=0, sticky="w")
+        self._opencode_button = ttk.Button(
+            heading, text="OpenCode CLI 翻譯…", style="Accent.TButton",
+            command=self._open_opencode_settings)
+        self._opencode_button.grid(row=0, column=1, rowspan=2, sticky="e",
+                                   padx=(SPACE["base"], 0))
+        ttk.Label(heading, text="翻譯 SRT 與 TXT；輸出只在整檔成功後才寫入。",
+                  style="CanvasMuted.TLabel").grid(
+            row=1, column=0, sticky="w", pady=(SPACE["hair"], 0))
 
         body = ScrollArea(self)
         body.grid(row=1, column=0, sticky="nsew")
@@ -288,17 +299,20 @@ class SubtitleTranslationTab(LogMixin, ttk.Frame):
         holder, self._batch_label = labelled_scale(
             grid.add("批次行數"), self._batch_var, 1, 50)
         holder.pack(anchor="w")
+        self._batch_scale = holder.scale
 
         self._temp_var = tk.DoubleVar(value=saved_temp)
         temp_holder, self._temp_label = labelled_scale(
             grid.add("溫度", column=1), self._temp_var, 0, 2, fmt="{:.2f}")
         temp_holder.pack(anchor="w")
+        self._temperature_scale = temp_holder.scale
 
         self._tokens_var = tk.IntVar(value=saved_tokens)
-        ttk.Combobox(
+        self._tokens_combo = ttk.Combobox(
             grid.add("最大輸出 tokens"), textvariable=self._tokens_var,
             values=[512, 1024, 2048, 4096, 8192, 16384, 32768],
-            width=10, state="readonly").pack(anchor="w")
+            width=10, state="readonly")
+        self._tokens_combo.pack(anchor="w")
 
         self._workers_var = tk.IntVar(value=saved_workers)
         workers_holder, self._workers_label = labelled_scale(
@@ -313,6 +327,11 @@ class SubtitleTranslationTab(LogMixin, ttk.Frame):
                         text="快速模式（跳過直譯，只輸出意譯）",
                         variable=self._fast_mode_var).grid(
             row=1, column=0, sticky="w", pady=(SPACE["snug"], 0))
+
+        self._generation_note = ttk.Label(self._adv_frame.body, text='', wraplength=620,
+                                          justify='left', style='Micro.TLabel')
+        self._generation_note.grid(row=2, column=0, sticky='w')
+        self._refresh_llm_profile_combo()
 
     def _create_control_section(self, parent, row):
         section = Section(parent, "執行", flush=True)
@@ -354,6 +373,8 @@ class SubtitleTranslationTab(LogMixin, ttk.Frame):
 
     def _refresh_llm_profile_combo(self):
         """Show saved profiles; the selector is meaningful only in remote mode."""
+        if hasattr(self, '_llm_mode_var'):
+            self._llm_mode_var.set(LLM_MODE_LABELS[current_mode(self._config_manager)])
         profiles = list_profiles(self._config_manager)
         names = [p.get('name', '') for p in profiles]
         self._llm_profile_combo['values'] = names
@@ -364,17 +385,40 @@ class SubtitleTranslationTab(LogMixin, ttk.Frame):
             self._llm_profile_combo.current(0)
         else:
             self._llm_profile_var.set('')
+        opencode = current_mode(self._config_manager) == MODE_OPENCODE
+        if hasattr(self, '_generation_note'):
+            self._generation_note.config(text=(
+                'OpenCode：每檔案一個 CLI session，直接讀檔、翻譯及寫檔；分批、溫度與 token 設定不適用。'
+                if opencode else ''))
+        if hasattr(self, '_temperature_scale'):
+            self._temperature_scale.state(('disabled',) if opencode else ('!disabled',))
+        if hasattr(self, '_batch_scale'):
+            self._batch_scale.state(('disabled',) if opencode else ('!disabled',))
+        if hasattr(self, '_tokens_combo'):
+            self._tokens_combo.config(state='disabled' if opencode else 'readonly')
+        if hasattr(self, '_context_mode_combo'):
+            self._context_mode_combo.config(state='disabled' if opencode else 'readonly')
         remote = current_mode(self._config_manager) == MODE_REMOTE
         state = 'readonly' if remote and names else 'disabled'
         self._llm_profile_combo.config(state=state)
         # Worker count for a remote run comes from the profile, so the local
         # slider would lie about what a run will do; grey it out instead.
         if hasattr(self, '_workers_scale'):
-            self._workers_scale.state(('disabled',) if remote else ('!disabled',))
+            self._workers_scale.state(('disabled',) if current_mode(self._config_manager) != MODE_LOCAL else ('!disabled',))
+
+    def _open_opencode_settings(self):
+        """Visible shortcut to the shared backend selector and CLI settings."""
+        self._llm_mode_var.set(LLM_MODE_LABELS[MODE_OPENCODE])
+        self._on_llm_mode_changed()
+        self._open_llm_settings()
 
     def _open_llm_settings(self):
-        LLMSettingsDialog(
-            self, self._config_manager, on_change=self._on_llm_settings_changed)
+        if current_mode(self._config_manager) == MODE_OPENCODE:
+            from opencode_settings_dialog import OpenCodeSettingsDialog
+            OpenCodeSettingsDialog(self, self._config_manager, self._on_llm_settings_changed)
+        else:
+            LLMSettingsDialog(
+                self, self._config_manager, on_change=self._on_llm_settings_changed)
 
     def _on_llm_settings_changed(self):
         self._refresh_llm_profile_combo()
@@ -393,7 +437,7 @@ class SubtitleTranslationTab(LogMixin, ttk.Frame):
         self._target_combo.bind('<<ComboboxSelected>>', self._on_language_changed)
 
     def _update_model_display(self):
-        if current_mode(self._config_manager) == MODE_REMOTE:
+        if current_mode(self._config_manager) != MODE_LOCAL:
             # In remote mode the translation model is the profile's model,
             # not whichever GGUF the Server tab last loaded.
             target = self._current_target()
@@ -548,7 +592,7 @@ class SubtitleTranslationTab(LogMixin, ttk.Frame):
         # The run owns this translator. Assigning it to self._translator is
         # display/config compatibility only: an active run is never replaced
         # (see refresh_model), and the run itself uses the local reference.
-        translator = LocalLLMTranslator(run_config)
+        translator = create_translator(run_config, local_factory=LocalLLMTranslator)
         self._translator = translator
         try:
             self._run_translation(translator, snapshot)
@@ -574,7 +618,7 @@ class SubtitleTranslationTab(LogMixin, ttk.Frame):
 
     def _stop_translation(self):
         self._stop_requested = True
-        self._log("WARNING", "正在停止…（等待目前這次模型請求結束）")
+        self._log("WARNING", "正在停止目前的翻譯工作…")
 
     def _run_translation(self, translator: LocalLLMTranslator,
                          snapshot: RunSnapshot):
@@ -605,6 +649,9 @@ class SubtitleTranslationTab(LogMixin, ttk.Frame):
                     break
                 self._failed_files += 1
                 self._log("ERROR", f"Failed: {Path(filepath).name} - {e}")
+                if isinstance(translator, OpenCodeFileTranslator) and isinstance(e, FatalProviderError):
+                    self._log('ERROR', 'OpenCode 拒絕任務；餘下檔案未執行，請先檢查模型及登入。')
+                    break
 
             # Snap the bar to the whole-file boundary once the file finishes;
             # within-file advancement is driven by _on_progress at line level.
@@ -666,6 +713,20 @@ class SubtitleTranslationTab(LogMixin, ttk.Frame):
         # The commit boundary: a Stop landing between the last response and
         # the write suppresses publication instead of racing it.
         commit_gate = CommitGate(lambda: getattr(self, '_stop_requested', False))
+
+        if isinstance(translator, OpenCodeFileTranslator):
+            translated = translator.translate_file(
+                filepath, target_lang,
+                cancel_check=lambda: getattr(self, '_stop_requested', False),
+                progress_callback=lambda c, t, status: self._on_progress(filepath.name, c, t, status),
+                log_callback=log_callback,
+            )
+            if not commit_gate.commit(lambda: atomic_write_text(output_path, translated)):
+                self._log('WARNING', f'Cancelled before commit: {filepath.name}')
+                return
+            self._on_progress(filepath.name, 1, 1, 'completed')
+            self._log('SUCCESS', f'Saved: {output_path}')
+            return
 
         if ext == '.srt':
             subtitles = parse_srt_from_file(str(filepath))

@@ -14,7 +14,7 @@ if errorlevel 1 goto no_python
 
 echo [INFO] Using Python: %PYTHON%
 echo [INFO] Checking dependencies...
-"%PYTHON%" -c "import psutil, tkinterdnd2, openai, httpx" >nul 2>&1
+"%PYTHON%" -c "import psutil, tkinterdnd2, openai, httpx, yt_dlp, yt_dlp_ejs" >nul 2>&1
 if not errorlevel 1 goto launch
 
 echo [INFO] Missing dependencies, trying to install...

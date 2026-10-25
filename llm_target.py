@@ -22,7 +22,8 @@ from typing import Any, Callable, Dict, List, Optional
 
 MODE_LOCAL = 'local'
 MODE_REMOTE = 'remote'
-MODES = (MODE_LOCAL, MODE_REMOTE)
+MODE_OPENCODE = 'opencode'
+MODES = (MODE_LOCAL, MODE_REMOTE, MODE_OPENCODE)
 
 
 def api_url_for_port(port):
@@ -78,6 +79,8 @@ class LLMTarget:
     proxy: Optional[str] = None
     max_workers: int = 3
     key_env: str = ''
+    executable: str = 'opencode'
+    timeout_seconds: int = 1800
 
     def __repr__(self) -> str:
         # repr travels into logs and tracebacks; the key must never ride along.
@@ -233,6 +236,8 @@ def resolve_llm_target(cm, get_port: Callable[[], int],
     user-facing message naming the profile — a run that cannot work should
     fail with an explanation, not a traceback.
     """
+    if current_mode(cm) == MODE_OPENCODE:
+        return opencode_target(cm)
     if current_mode(cm) == MODE_REMOTE:
         return _remote_target(cm)
     return _local_target(cm, get_port, get_local_model)
@@ -260,4 +265,19 @@ def _remote_target(cm) -> LLMTarget:
         proxy=(profile.get('proxy') or '').strip() or None,
         max_workers=max_workers,
         key_env=api_key_env,
+    )
+
+
+
+def opencode_target(cm) -> LLMTarget:
+    """One CLI configuration snapshot; model login stays with OpenCode."""
+    try:
+        timeout = max(1, int(_get(cm, 'llm.opencode.timeout_seconds', 1800)))
+    except (ValueError, TypeError):
+        timeout = 1800
+    return LLMTarget(
+        mode=MODE_OPENCODE, name='OpenCode CLI', api_url='',
+        model=str(_get(cm, 'llm.opencode.model', '')).strip(),
+        executable=str(_get(cm, 'llm.opencode.executable', 'opencode')).strip(),
+        timeout_seconds=timeout, max_workers=1,
     )

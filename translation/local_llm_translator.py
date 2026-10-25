@@ -232,11 +232,8 @@ class LocalLLMTranslator:
         if self._openai_client is None:
             from translation.openai_client import OpenAIClient
             self._openai_client = OpenAIClient(
-                api_url=self.api_url,
-                model=self._api_model,
-                api_key=self.api_key,
-                proxy=self.proxy,
-                timeout=180.0
+                api_url=self.api_url, model=self._api_model,
+                api_key=self.api_key, proxy=self.proxy, timeout=180.0,
             )
 
         return self._openai_client

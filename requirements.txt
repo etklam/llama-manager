@@ -17,6 +17,10 @@
 psutil>=5.9.0
 tkinterdnd2
 
+# URL audio-only downloads; default extras include YouTube's EJS support.
+# Keep updatable because source sites regularly change their extractors.
+yt-dlp[default]>=2026.2.4
+
 # Subtitle translation dependencies
 openai>=2.8.1,<2.9.0
 httpx>=0.28.0,<1.0.0

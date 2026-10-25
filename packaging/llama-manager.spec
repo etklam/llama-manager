@@ -15,6 +15,10 @@ datas = [(str(ROOT / name), ".") for name in
          if (ROOT / name).is_file()]
 datas += collect_data_files("tkinterdnd2")
 hiddenimports = collect_submodules("tkinterdnd2")
+# yt-dlp loads extractors dynamically; EJS ships JavaScript data files.
+hiddenimports += collect_submodules("yt_dlp")
+hiddenimports += collect_submodules("yt_dlp_ejs")
+datas += collect_data_files("yt_dlp_ejs")
 
 a = Analysis(
     [str(ROOT / "llama_manager.py")],

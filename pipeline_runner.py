@@ -12,6 +12,9 @@ from whisper_transcription import (
 )
 from transcription_runner import TranscriptionPresenter, TranscriptionRunner
 from translation.local_llm_translator import LocalLLMTranslator
+from translation.translator_factory import create_translator
+from translation.opencode_session import OpenCodeFileTranslator
+from translation.transport import FatalProviderError
 from translation.preflight import PreflightPlan, plan_for_target, run_preflight
 from utils.atomic_io import CommitGate, atomic_write_text
 from utils.srt_parser import parse_srt_from_file, generate_srt_from_list, output_path_for
@@ -144,7 +147,7 @@ class PipelineRunner:
         probe pays off; a remote API has no cold start to wait through, so its
         plan (a configuration check) is returned immediately.
         """
-        if target.mode == 'remote':
+        if target.mode != 'local':
             return plan_for_target(target, requested_workers)
         return self._wait_for_server(target.api_url, requested_workers)
 
@@ -258,6 +261,9 @@ class PipelineRunner:
                     self.failed_files += 1
                     self._on_progress(f"Error: {Path(filepath).name} - {e}")
                     self._on_log(f"Error: {Path(filepath).name} - {e}")
+                    if target.mode == 'opencode' and isinstance(e, FatalProviderError):
+                        self._on_log('OpenCode 拒絕任務；餘下檔案未執行，請先檢查模型及登入。')
+                        break
         except Exception as error:
             self.startup_error = f"{type(error).__name__}: {error}"
             self._on_progress(f"Error: {self.startup_error}")
@@ -338,7 +344,7 @@ class PipelineRunner:
         unchanged.
         """
         if self._translator is None or config != self._translator_config:
-            self._translator = LocalLLMTranslator(config)
+            self._translator = create_translator(config, local_factory=LocalLLMTranslator)
             self._translator_config = dict(config)
         return self._translator
 
@@ -359,9 +365,9 @@ class PipelineRunner:
         )
 
         if not config.get('model'):
-            if target is not None and target.mode == 'remote':
+            if target is not None and target.mode != 'local':
                 raise RuntimeError(
-                    "No model configured - set one in the active remote profile")
+                    "No model configured - set one in the selected LLM backend")
             raise RuntimeError("No model loaded - select a model on the Server tab")
 
         # Align workers with the plan's decision. Workers past the server's slot
@@ -380,6 +386,19 @@ class PipelineRunner:
         # the write suppresses publication instead of racing it.
         commit_gate = CommitGate(lambda: getattr(self, '_stop_requested', False))
         translator = self._get_translator(config)
+
+        if isinstance(translator, OpenCodeFileTranslator):
+            translated = translator.translate_file(
+                source, target_lang,
+                cancel_check=lambda: getattr(self, '_stop_requested', False),
+                progress_callback=lambda c, t, status: self._on_progress(f'{source.name}: {status}'),
+                log_callback=lambda level, msg: self._on_log(f'[{level}] {msg}'),
+            )
+            if not commit_gate.commit(lambda: atomic_write_text(out_path, translated)):
+                self._on_progress(f'Cancelled before commit: {source.name}')
+                return False
+            self._on_progress(f'Saved: {Path(out_path).name}')
+            return True
 
         if source.suffix.lower() == '.txt':
             # TXT is full-text translation: one request with its own budget

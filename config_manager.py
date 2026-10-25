@@ -73,7 +73,8 @@ DEFAULT_CONFIG = {
         'model_dir': '',
         'last_model': '',
         'language': 'auto',
-        'threads': 8
+        'threads': 8,
+        'download_dir': ''
     },
     # Where translation LLM requests go. `local` is the llama-server this app
     # launches; `remote` is a saved OpenAI-compatible profile. Profiles never
@@ -82,7 +83,8 @@ DEFAULT_CONFIG = {
     'llm': {
         'mode': 'local',
         'active_profile_id': '',
-        'profiles': []
+        'profiles': [],
+        'opencode': {'executable': 'opencode', 'model': '', 'timeout_seconds': 1800}
     }
 }
 
@@ -333,8 +335,8 @@ class ConfigManager:
         # Validate llm section if it exists
         if 'llm' in self._config:
             llm_config = self._config['llm']
-            if llm_config.get('mode', 'local') not in ('local', 'remote'):
-                errors.append("'llm.mode' must be 'local' or 'remote'")
+            if llm_config.get('mode', 'local') not in ('local', 'remote', 'opencode'):
+                errors.append("'llm.mode' must be 'local', 'remote' or 'opencode'")
             if not isinstance(llm_config.get('profiles', []), list):
                 errors.append("'llm.profiles' must be a list")
             for profile in llm_config.get('profiles', []) or []:

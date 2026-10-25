@@ -1,4 +1,4 @@
-AUDIO_EXTENSIONS = {'.wav', '.mp3', '.flac', '.ogg', '.m4a', '.aac', '.wma'}
+AUDIO_EXTENSIONS = {'.wav', '.mp3', '.flac', '.ogg', '.opus', '.m4a', '.aac', '.wma'}
 VIDEO_EXTENSIONS = {'.mp4', '.mkv', '.avi', '.mov', '.wmv', '.webm', '.ts'}
 
 SUPPORTED_MEDIA = AUDIO_EXTENSIONS | VIDEO_EXTENSIONS

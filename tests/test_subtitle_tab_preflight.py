@@ -104,6 +104,7 @@ def _make_tab(*, workers=3, files=('/test/a.srt',), config=None):
     tab._stop_btn = Mock()
     tab._file_listbox = Mock()
     tab._progress_label = Mock()
+    tab._progress_bar = Mock()
     tab._clear_log = Mock()
     tab._log = Mock()
     tab._run_translation = Mock()
@@ -133,7 +134,7 @@ def test_failed_file_is_not_reported_as_all_translated():
     tab._translate_file = Mock(side_effect=RuntimeError('L12: server timeout'))
     SubtitleTranslationTab._run_translation(
         tab, Mock(), _snapshot_for(_config_for(), files=tuple(tab._file_list)))
-    tab._progress_label.config.assert_called_with(text='Finished with 1 failed file(s)')
+    tab._progress_label.config.assert_called_with(text='完成，但有 1 個檔案失敗')
     assert not any(args[0] == 'SUCCESS' for args, _ in tab._log.call_args_list)
 
 

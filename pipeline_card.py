@@ -169,9 +169,8 @@ class PipelineCard(ttk.Frame):
             values=list(CONTEXT_MODE_LABELS.values()), state="readonly")
         self._pipe_context_mode_combo.pack(fill="x")
 
-        # Read-only mirror of the Subtitle surface's selector: this card
-        # consumes whichever LLM backend was chosen there and deliberately
-        # does not offer a second switch for the same setting.
+        # Mirror the app-wide backend selected in the Workbench cards or
+        # Subtitle surface. The run snapshots this target before dispatch.
         self._llm_label = ttk.Label(settings, text="", style="Micro.TLabel",
                                     wraplength=260, justify="left")
         self._llm_label.grid(row=1, column=0, sticky="w", pady=(SPACE["snug"], 0))
@@ -209,13 +208,14 @@ class PipelineCard(ttk.Frame):
         try:
             target = resolve_llm_target(
                 self._config, self._get_port, self._get_current_model)
-            if target.mode == 'remote':
+            if hasattr(self, '_pipe_context_mode_combo'):
+                self._pipe_context_mode_combo.config(state='disabled' if target.mode == 'opencode' else 'readonly')
+            if target.mode != 'local':
                 self._llm_label.config(
-                    text=f"翻譯後端：{target.name} · {target.model or '(未設定模型)'}"
-                         "（在「字幕翻譯」切換）")
+                    text=f"翻譯後端：{target.name} · {target.model or '(未設定模型)'}")
             else:
                 self._llm_label.config(
-                    text="翻譯後端：本地 llama-server（在「字幕翻譯」切換）")
+                    text="翻譯後端：本地 llama-server")
         except Exception:
             self._llm_label.config(text="")
 
@@ -275,8 +275,11 @@ class PipelineCard(ttk.Frame):
 
         self._pipe_start_btn.state(("disabled",))
         self._pipe_stop_btn.state(("!disabled",))
-        checking = ("檢查遠端 LLM 連線…" if current_mode(self._config) == 'remote'
-                    else "檢查本地 llama-server…")
+        checking = {
+            'local': '檢查本地 llama-server…',
+            'remote': '檢查遠端 LLM 連線…',
+            'opencode': '檢查 OpenCode CLI…（無需 llama-server）',
+        }[current_mode(self._config)]
         self._pipe_status.set("busy", checking)
         run_bus.begin(CHANNEL_PIPELINE, "管線啟動中", checking)
 

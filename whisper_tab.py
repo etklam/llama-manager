@@ -4,8 +4,11 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 import os
 import threading
+from dataclasses import replace
 from pathlib import Path
 
+from app_paths import user_data_dir
+from audio_download import parse_urls
 from whisper_transcription import (
     TranscriptionRequest,
     WhisperTranscriber,
@@ -21,6 +24,7 @@ from ui_helpers import (
 )
 from ui_kit import ActionBar, FieldGrid, ScrollArea, Section, labelled_scale
 from ui_tokens import SPACE
+from ui_theme import theme
 from file_listbox import FileListbox, scan_directory
 from whisper_policy import (
     chunking_enabled,
@@ -62,9 +66,14 @@ class _WhisperTabPresenter(TranscriptionPresenter):
         self._tab._schedule_ui(
             lambda: self._tab._on_srt_generated(srt_path))
 
-    def finished(self, stopped):
+    def audio_downloaded(self, path):
         self._tab._schedule_ui(
-            lambda: self._tab._on_transcription_done(stopped))
+            lambda: self._tab._file_listbox_widget.add(str(path)))
+
+    def finished(self, stopped):
+        report = self._tab._runner.last_report
+        self._tab._schedule_ui(
+            lambda: self._tab._on_transcription_done(stopped, report))
 
 
 class WhisperTab(LogMixin, ttk.Frame):
@@ -83,6 +92,7 @@ class WhisperTab(LogMixin, ttk.Frame):
         self._runner = TranscriptionRunner(
             transcriber or WhisperTranscriber(), _WhisperTabPresenter(self))
         self._file_list: list = []
+        self._busy = False
         # Last values the presenter reported, so status and progress (which
         # arrive on separate callbacks) can be published to the header together.
         self._last_status = "轉錄中"
@@ -105,7 +115,7 @@ class WhisperTab(LogMixin, ttk.Frame):
                      padx=SPACE["page"], pady=(SPACE["section"], SPACE["loose"]))
         ttk.Label(heading, text="語音轉錄", style="Display.TLabel").pack(anchor="w")
         ttk.Label(heading,
-                  text="用 whisper.cpp 把影音批次轉成 SRT；完成的字幕會送進翻譯佇列。",
+                  text="本機影音或網址音訊 → 逐字稿／SRT；完成的字幕會送進翻譯佇列。",
                   style="CanvasMuted.TLabel").pack(anchor="w",
                                                    pady=(SPACE["hair"], 0))
 
@@ -115,8 +125,9 @@ class WhisperTab(LogMixin, ttk.Frame):
         content.columnconfigure(0, weight=1)
 
         self._create_file_section(content, row=0)
-        self._create_settings_section(content, row=1)
-        self._create_control_section(content, row=2)
+        self._create_url_section(content, row=1)
+        self._create_settings_section(content, row=2)
+        self._create_control_section(content, row=3)
 
     def _create_file_section(self, parent, row):
         """The queue leads: on this surface the operator's first act is adding files."""
@@ -128,7 +139,7 @@ class WhisperTab(LogMixin, ttk.Frame):
         self._file_listbox_widget = FileListbox(
             section.body, valid_extensions=SUPPORTED_MEDIA,
             filetypes_label="影音檔",
-            filetypes_exts=[".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac",
+            filetypes_exts=[".wav", ".mp3", ".flac", ".ogg", ".opus", ".m4a", ".aac",
                             ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".webm", ".ts"],
             on_change=self._sync_file_list,
             empty_hint="拖放影音檔或整個資料夾到這裡",
@@ -148,6 +159,43 @@ class WhisperTab(LogMixin, ttk.Frame):
                         variable=self._skip_exist_var,
                         command=self._on_setting_changed).pack(
             side=tk.LEFT, padx=(SPACE["base"], 0))
+
+    def _create_url_section(self, parent, row):
+        section = Section(
+            parent, "網址 → 逐字稿（yt-dlp）",
+            "每行一個影片網址，只下載音訊。完成後保留音訊、TXT 逐字稿及 SRT 字幕。")
+        section.grid(row=row, column=0, sticky="ew", padx=SPACE["page"],
+                     pady=(0, SPACE["loose"]))
+        self._url_text = tk.Text(section.body, height=3, width=40, wrap="word")
+        theme().register_classic(self._url_text, "text")
+        self._url_text.grid(row=0, column=0, sticky="ew",
+                            pady=(0, SPACE["base"]))
+
+        grid = FieldGrid(section.body, label_width=12)
+        grid.grid(row=1, column=0, sticky="ew")
+        cell = grid.add("輸出資料夾")
+        self._download_dir_var = tk.StringVar(
+            value=str(user_data_dir() / "downloads"))
+        ttk.Entry(cell, textvariable=self._download_dir_var,
+                  style="Mono.TEntry").pack(side="left", fill="x", expand=True)
+        ttk.Button(cell, text="瀏覽…", style="Ghost.TButton",
+                   command=self._browse_download_dir).pack(
+            side="left", padx=(SPACE["snug"], 0))
+        self._url_start_btn = ttk.Button(
+            section.body, text="下載音訊並轉錄", style="Accent.TButton",
+            command=self._start_url_transcription)
+        self._url_start_btn.grid(row=2, column=0, sticky="w")
+        ttk.Label(
+            section.body,
+            text="共用下方 Whisper 設定及停止按鈕。YouTube 需安裝 Deno 或 Node.js；不支援播放清單及直播。",
+            style="Micro.TLabel", wraplength=560, justify="left").grid(
+                row=3, column=0, sticky="w", pady=(SPACE["snug"], 0))
+
+    def _browse_download_dir(self):
+        path = filedialog.askdirectory(title="選擇音訊及逐字稿輸出資料夾")
+        if path:
+            self._download_dir_var.set(path)
+            self._save_settings()
 
     def _create_settings_section(self, parent, row):
         section = Section(parent, "whisper.cpp 設定")
@@ -291,6 +339,8 @@ class WhisperTab(LogMixin, ttk.Frame):
         self._threads_label.config(text=str(self._threads_var.get()))
         self._chunk_var.set(chunking_enabled(cm))
         self._skip_exist_var.set(skip_existing_enabled(cm))
+        self._download_dir_var.set(
+            cm.get("whisper.download_dir", "") or str(user_data_dir() / "downloads"))
 
     def _save_settings(self):
         cm = self._config_manager
@@ -304,6 +354,7 @@ class WhisperTab(LogMixin, ttk.Frame):
         cm.set("whisper.last_model", self._model_var.get())
         cm.set("whisper.language", self._get_language_code())
         cm.set("whisper.threads", int(float(self._threads_var.get())))
+        cm.set("whisper.download_dir", self._download_dir_var.get().strip())
         set_chunking_enabled(cm, bool(self._chunk_var.get()))
         set_skip_existing_enabled(cm, bool(self._skip_exist_var.get()))
         if self._on_tools_changed:
@@ -394,6 +445,8 @@ class WhisperTab(LogMixin, ttk.Frame):
         self._file_list = self._file_listbox_widget.files
 
     def _start_transcription(self):
+        if self._busy:
+            return
         if not self._file_list:
             messagebox.showwarning("沒有檔案", "請先選擇要轉錄的影音檔。")
             return
@@ -417,29 +470,65 @@ class WhisperTab(LogMixin, ttk.Frame):
                 "全部已有字幕", "所選檔案都已經有對應的 SRT，沒有需要轉錄的項目。")
             return
 
+        self._save_settings()
+        files = list(self._transcribable_files())
+        request_template = self._build_request(files[0])
+        self._begin_run(f"轉錄 {len(files)} 個檔案")
+
+        thread = threading.Thread(
+            target=self._run_transcription,
+            args=(files, request_template), daemon=True)
+        thread.start()
+
+    def _begin_run(self, title):
+        self._busy = True
         self._start_btn.config(state="disabled")
+        self._url_start_btn.config(state="disabled")
         self._stop_btn.config(state="normal")
         self._progress_var.set(0)
         self._progress_bar.configure(style="Accent.Horizontal.TProgressbar")
         self._last_percent = None
-        run_bus.begin(CHANNEL_WHISPER,
-                      f"轉錄 {len(self._transcribable_files())} 個檔案", "準備中…")
+        self._last_status = "準備中…"
+        run_bus.begin(CHANNEL_WHISPER, title, "準備中…")
 
-        self._save_settings()
-
-        thread = threading.Thread(target=self._run_transcription, daemon=True)
-        thread.start()
+    def _start_url_transcription(self):
+        if self._busy or self._runner.running:
+            return
+        try:
+            urls = parse_urls(self._url_text.get("1.0", "end"))
+            if not urls:
+                raise ValueError("請先輸入影片網址，每行一個。")
+            directory = self._download_dir_var.get().strip()
+            if not directory:
+                raise ValueError("請選擇音訊及逐字稿輸出資料夾。")
+            if not self._cli_var.get().strip() or not self._model_var.get():
+                raise ValueError("請先設定下方的 whisper-cli 路徑及轉錄模型。")
+            self._save_settings()
+            # Capture all Tk variables on the UI thread. Worker requests only
+            # replace the downloaded source, even if settings change mid-run.
+            template = self._build_request("download.wav")
+            if not template.cli_path.is_file() or not template.model_path.is_file():
+                raise ValueError("找不到 whisper-cli 或轉錄模型，請檢查設定路徑。")
+            output_dir = Path(directory).expanduser().resolve()
+            output_dir.mkdir(parents=True, exist_ok=True)
+        except (ValueError, OSError) as exc:
+            messagebox.showwarning("無法開始網址轉錄", str(exc))
+            return
+        skip_existing = bool(self._skip_exist_var.get())
+        self._begin_run(f"下載音訊並轉錄 {len(urls)} 個網址")
+        threading.Thread(
+            target=self._runner.run_urls,
+            args=(urls, output_dir, lambda path: replace(template, source=Path(path))),
+            kwargs={"skip_existing": skip_existing}, daemon=True,
+        ).start()
 
     def _stop_transcription(self):
         self._runner.stop()
-        self._log("WARNING", "正在取消目前的轉錄…")
+        self._log("WARNING", "正在取消下載／轉錄；網路請求返回後會停止…")
 
-    def _run_transcription(self):
-        files = self._transcribable_files()
-        for f in self._file_list:
-            if f not in files:
-                self._log("INFO", f"Skipped (SRT exists): {Path(f).name}")
-        self._runner.run_files(files, self._build_request)
+    def _run_transcription(self, files, template):
+        self._runner.run_files(
+            files, lambda path: replace(template, source=Path(path)))
 
     def _transcribable_files(self):
         """The file list for a run: without SRT-already-exists files when skipping.
@@ -474,20 +563,27 @@ class WhisperTab(LogMixin, ttk.Frame):
             chunk_long_audio=bool(self._chunk_var.get()),
         )
 
-    def _on_transcription_done(self, stopped: bool):
+    def _on_transcription_done(self, stopped: bool, report=None):
+        self._busy = False
         self._start_btn.config(state="normal")
+        self._url_start_btn.config(state="normal")
         self._stop_btn.config(state="disabled")
 
         if stopped:
             outcome, message = "warn", "已停止"
             self._log("INFO", "轉錄已停止")
+        elif report and report.failed:
+            outcome = "error"
+            message = f"完成 {report.completed} 個，失敗 {report.failed} 個，請查看執行日誌"
+            self._log("ERROR", message)
         else:
             outcome, message = "ok", "全部完成"
             self._log("SUCCESS", "所有檔案轉錄完成！")
         self._progress_label.config(text=message)
         self._progress_bar.configure(
             style={"ok": "Ok.Horizontal.TProgressbar",
-                   "warn": "Warn.Horizontal.TProgressbar"}[outcome])
+                   "warn": "Warn.Horizontal.TProgressbar",
+                   "error": "Danger.Horizontal.TProgressbar"}[outcome])
         run_bus.end(CHANNEL_WHISPER, "語音轉錄", outcome, message)
 
     def on_surface_shown(self) -> None:
