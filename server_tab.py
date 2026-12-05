@@ -432,18 +432,31 @@ class ServerTab(LogMixin, ttk.Frame):
 
     def _check_server_exe(self):
         self._apply_server_exe()
-        if self._tool_manager:
-            status = self._tool_manager.check(
-                "llama-server", self.server_exe_var.get().strip(), probe=True)
-            self.server_exe_status.config(text=status.message)
-            (messagebox.showinfo if status.available else messagebox.showwarning)(
-                "工具檢查", status.message)
-            return status.available
-        path = Path(self.server_exe_var.get().strip())
-        available = path.is_file() or (path.parent == Path("."))
-        message = "可用" if available else f"檔案不存在：{path}"
+        path = self.server_exe_var.get().strip()
+        self.server_exe_status.config(text="檢查中…")
+
+        def work():
+            if self._tool_manager:
+                status = self._tool_manager.check(
+                    "llama-server", path, probe=True)
+                available, message = status.available, status.message
+            else:
+                candidate = Path(path)
+                available = candidate.is_file() or (
+                    candidate.parent == Path("."))
+                message = "可用" if available else f"檔案不存在：{candidate}"
+            try:
+                self.winfo_toplevel().after(
+                    0, lambda: self._finish_server_exe_check(available, message))
+            except tk.TclError:
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _finish_server_exe_check(self, available, message):
         self.server_exe_status.config(text=message)
-        return available
+        (messagebox.showinfo if available else messagebox.showwarning)(
+            "工具檢查", message)
 
     def _refresh_server_exe_status(self):
         if not hasattr(self, "server_exe_status"):
@@ -579,8 +592,33 @@ class ServerTab(LogMixin, ttk.Frame):
             self.log("ERROR", "\u555F\u52D5\u5931\u6557")
 
     def stop_server(self):
-        if self._do_stop_server():
+        if getattr(self, '_stop_in_progress', False):
+            return
+        if not self._server.running:
+            self._do_stop_server()
+            return
+        # Process termination waits for the OS; keep it off the UI thread.
+        self._stop_in_progress = True
+        self.stop_button.config(state="disabled")
+        self.status_label.set("busy", "正在停止…")
+
+        def work():
+            ok = self._do_stop_server()
+            try:
+                self.winfo_toplevel().after(
+                    0, lambda: self._finish_stop_server(ok))
+            except tk.TclError:
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _finish_stop_server(self, ok):
+        self._stop_in_progress = False
+        if ok:
             self.log("SUCCESS", "\u670D\u52A1\u5668\u5DF2\u505C\u6B62")
+        else:
+            self.stop_button.config(state="normal")
+            self.status_label.set("warn", "停止失敗")
 
     def _do_start_server(self, model_name, port):
         model_path = self._models.get_model_path(model_name)

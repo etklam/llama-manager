@@ -398,18 +398,29 @@ class WhisperTab(LogMixin, ttk.Frame):
             self._save_settings()
 
     def _check_media_tool(self, name, variable):
-        if self._tool_manager:
-            status = self._tool_manager.check(
-                name, variable.get().strip() or None, probe=True)
-            self._media_tools_status.config(text=status.message)
-            (messagebox.showinfo if status.available else messagebox.showwarning)(
-                "工具檢查", status.message)
-            return status.available
-        path = variable.get().strip()
-        available = bool(path) and Path(path).is_file()
-        message = "可用" if available else f"找不到 {name}：{path or 'PATH'}"
+        value = variable.get().strip()
+        self._media_tools_status.config(text="檢查中…")
+
+        def work():
+            if self._tool_manager:
+                status = self._tool_manager.check(
+                    name, value or None, probe=True)
+                available, message = status.available, status.message
+            else:
+                available = bool(value) and Path(value).is_file()
+                message = "可用" if available else f"找不到 {name}：{value or 'PATH'}"
+            try:
+                self.winfo_toplevel().after(
+                    0, lambda: self._finish_media_tool_check(available, message))
+            except tk.TclError:
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _finish_media_tool_check(self, available, message):
         self._media_tools_status.config(text=message)
-        return available
+        (messagebox.showinfo if available else messagebox.showwarning)(
+            "工具檢查", message)
 
     def _scan_models(self):
         self._save_settings()

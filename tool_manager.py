@@ -114,12 +114,16 @@ class ToolManager:
             try:
                 result = subprocess.run(
                     [str(candidate), "--version"], capture_output=True,
-                    text=True, timeout=5, encoding="utf-8", errors="replace")
+                    text=True, timeout=5, encoding="utf-8", errors="replace",
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             except (OSError, subprocess.SubprocessError) as error:
                 return ToolStatus(name, candidate, False,
                                   f"無法啟動 {candidate}：{error}")
             output = (result.stdout or result.stderr or "").strip()
             version = output.splitlines()[0] if output else "未回報版本"
+            if result.returncode:
+                return ToolStatus(name, candidate, False,
+                                  f"檢查失敗（退出碼 {result.returncode}）：{version}")
             return ToolStatus(name, candidate, True,
                               f"可用：{version}")
         return ToolStatus(name, candidate, True, "可用")
