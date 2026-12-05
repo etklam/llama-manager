@@ -71,7 +71,23 @@ class Store:
 
     def load_page(self, source, ocr_identity):
         path = self.root / 'pages' / (source['id'] + '.json')
-        source_hash = file_hash(source['path'])
+        try:
+            source_hash = file_hash(source['path'])
+        except OSError as error:
+            # One moved/deleted image must not abort every other page in the
+            # document; surface it as a failed page instead.
+            page = {
+                **source,
+                'fingerprint': '',
+                'source_hash': '',
+                'status': 'failed',
+                'raw': '',
+                'revision': 0,
+                'segments': [],
+                'warnings': [str(error)],
+            }
+            self.pages.append(page)
+            return page
         identity = digest([source_hash, ocr_identity, PREPROCESS])
         page = None
         if path.exists():

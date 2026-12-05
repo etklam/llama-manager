@@ -126,3 +126,18 @@ def test_atomic_replace_failure_keeps_previous_checkpoint(tmp_path):
         with pytest.raises(OSError, match="replace failed"):
             store.save_page(pages[0])
     assert path.read_bytes() == before
+
+
+def test_missing_page_is_marked_failed_without_aborting_the_document(tmp_path):
+    existing = tmp_path / "page.png"
+    _image(existing)
+    missing = tmp_path / "gone.png"
+    sources = page_sources([str(existing), str(missing)])
+    store = Store(tmp_path / "output", "doc", sources, CommitGate())
+
+    pages = [store.load_page(source, "ocr-model-v1") for source in sources]
+
+    assert pages[0]["status"] == "pending"
+    assert pages[1]["status"] == "failed"
+    assert "gone.png" in pages[1]["warnings"][0]
+    assert len(store.pages) == 2
