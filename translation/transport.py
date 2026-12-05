@@ -19,8 +19,9 @@ from __future__ import annotations
 
 import enum
 import logging
+import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Optional, Tuple
 
 import httpx
@@ -142,13 +143,28 @@ class TransportStats:
     logical_requests: int = 0
     http_attempts: int = 0
     retries: int = 0
+    _lock: threading.Lock = field(
+        default_factory=threading.Lock, repr=False, compare=False)
+
+    def record_logical(self) -> None:
+        with self._lock:
+            self.logical_requests += 1
+
+    def record_attempt(self) -> None:
+        with self._lock:
+            self.http_attempts += 1
+
+    def record_retry(self) -> None:
+        with self._lock:
+            self.retries += 1
 
     def as_log_dict(self) -> Dict[str, int]:
-        return {
-            'logical_requests': self.logical_requests,
-            'http_attempts': self.http_attempts,
-            'retries': self.retries,
-        }
+        with self._lock:
+            return {
+                'logical_requests': self.logical_requests,
+                'http_attempts': self.http_attempts,
+                'retries': self.retries,
+            }
 
 
 def _default_note(event: Dict[str, Any]) -> None:
@@ -196,7 +212,7 @@ def request_with_retry(
             raise TransportCancelledError('transport dispatch cancelled')
         attempt += 1
         if stats is not None:
-            stats.http_attempts += 1
+            stats.record_attempt()
         try:
             return dispatch()
         except openai.LengthFinishReasonError:
@@ -246,7 +262,7 @@ def request_with_retry(
                 ) from exc
 
             if stats is not None:
-                stats.retries += 1
+                stats.record_retry()
             note({'level': 'INFO', 'attempt': attempt,
                   'result': 'retryable failure; backing off',
                   'error_type': type(exc).__name__, 'status': status,

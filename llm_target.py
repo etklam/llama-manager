@@ -25,14 +25,25 @@ MODE_REMOTE = 'remote'
 MODE_OPENCODE = 'opencode'
 MODES = (MODE_LOCAL, MODE_REMOTE, MODE_OPENCODE)
 
+# A profile asking for hundreds of workers would hammer a provider without
+# improving throughput; the UI slider itself is bounded to 8.
+MAX_WORKERS = 16
 
-def api_url_for_port(port):
+
+def api_url_for_port(port, host: str = 'localhost'):
     """Base URL of the local llama-server's OpenAI-compatible API.
 
     Shared so the preflight probe and the translator cannot end up pointing at
-    different endpoints.
+    different endpoints. A wildcard or loopback binding is addressed through
+    ``localhost``; an explicit LAN address is preserved so a server bound only
+    to that interface is still reachable.
     """
-    return f'http://localhost:{port}/v1'
+    if not isinstance(host, str) or not host.strip():
+        host = 'localhost'
+    host = host.strip()
+    if host in ('127.0.0.1', '0.0.0.0', '::', '::1', 'localhost'):
+        host = 'localhost'
+    return f'http://{host}:{port}/v1'
 
 
 class SessionKeyStore:
@@ -130,11 +141,19 @@ def current_mode(cm) -> str:
 
 def list_profiles(cm) -> List[Dict[str, Any]]:
     profiles = _get(cm, 'llm.profiles', [])
-    return profiles if isinstance(profiles, list) else []
+    if not isinstance(profiles, list):
+        return []
+    # A hand-edited config may contain a stray string; fail soft so one bad
+    # entry cannot crash every surface that reads profiles.
+    return [profile for profile in profiles if isinstance(profile, dict)]
 
 
 def active_profile(cm) -> Optional[Dict[str, Any]]:
     active_id = _get(cm, 'llm.active_profile_id', '')
+    if not active_id:
+        # An empty id is "no selection", not a profile whose id happens to be
+        # empty (hand-edited configs may omit the field).
+        return None
     for profile in list_profiles(cm):
         if profile.get('id') == active_id:
             return profile
@@ -162,7 +181,8 @@ def sanitize_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
         sanitized[field] = value.strip() if isinstance(value, str) else ''
     sanitized['base_url'] = normalize_base_url(sanitized.get('base_url') or '')
     try:
-        sanitized['max_workers'] = max(1, int(sanitized.get('max_workers', 3)))
+        sanitized['max_workers'] = max(
+            1, min(MAX_WORKERS, int(sanitized.get('max_workers', 3))))
     except (TypeError, ValueError):
         sanitized['max_workers'] = 3
     return sanitized
@@ -195,7 +215,11 @@ def delete_profile(cm, profile_id: str) -> None:
     profiles = [p for p in list_profiles(cm) if p.get('id') != profile_id]
     cm.set('llm.profiles', profiles)
     if _get(cm, 'llm.active_profile_id', '') == profile_id:
-        cm.set('llm.active_profile_id', '')
+        # Keep remote mode usable after deleting its active profile: the next
+        # saved profile becomes active instead of leaving the UI pointing at
+        # an id that no longer exists.
+        next_id = profiles[0].get('id', '') if profiles else ''
+        cm.set('llm.active_profile_id', next_id)
     SESSION_KEYS.set(profile_id, '')
 
 
@@ -215,13 +239,14 @@ def set_active_profile(cm, profile_id: str) -> None:
 def _local_target(cm, get_port: Callable[[], int],
                   get_model: Callable[[], str]) -> LLMTarget:
     try:
-        max_workers = max(1, int(_get(cm, 'ui.max_workers', 3)))
+        max_workers = max(1, min(MAX_WORKERS, int(_get(cm, 'ui.max_workers', 3))))
     except (TypeError, ValueError):
         max_workers = 3
     return LLMTarget(
         mode=MODE_LOCAL,
         name='llama-server (local)',
-        api_url=api_url_for_port(get_port()),
+        api_url=api_url_for_port(
+            get_port(), _get(cm, 'server.host', 'localhost')),
         model=(get_model() or ''),
         max_workers=max_workers,
     )
@@ -244,8 +269,13 @@ def resolve_llm_target(cm, get_port: Callable[[], int],
 
 
 def _remote_target(cm) -> LLMTarget:
-    profile = active_profile(cm) or {}
-    profile_id = _get(cm, 'llm.active_profile_id', '')
+    profile = active_profile(cm)
+    if profile is None:
+        # A config hand-edited before active_profile_id existed (or after a
+        # crash between writes) should still resolve to a usable profile.
+        profiles = list_profiles(cm)
+        profile = profiles[0] if profiles else {}
+    profile_id = profile.get('id') or _get(cm, 'llm.active_profile_id', '')
     api_key_env = profile.get('api_key_env') or ''
     # Session key first: an explicitly typed key wins over a possibly stale
     # environment value for exactly as long as the user keeps it in the UI.
@@ -253,7 +283,7 @@ def _remote_target(cm) -> LLMTarget:
     if not api_key and api_key_env:
         api_key = os.environ.get(api_key_env, '')
     try:
-        max_workers = max(1, int(profile.get('max_workers', 3)))
+        max_workers = max(1, min(MAX_WORKERS, int(profile.get('max_workers', 3))))
     except (TypeError, ValueError):
         max_workers = 3
     return LLMTarget(

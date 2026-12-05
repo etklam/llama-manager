@@ -17,7 +17,6 @@ import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import replace
-from pathlib import Path
 from typing import Callable, List, Dict, Optional, TYPE_CHECKING
 
 # Import LLMClient port for type checking
@@ -231,9 +230,18 @@ class LocalLLMTranslator:
         # Create OpenAIClient from config
         if self._openai_client is None:
             from translation.openai_client import OpenAIClient
+            target = self._config.get('target')
+            local = getattr(target, 'mode', 'local') == 'local'
             self._openai_client = OpenAIClient(
                 api_url=self.api_url, model=self._api_model,
                 api_key=self.api_key, proxy=self.proxy, timeout=180.0,
+                # A localhost llama-server must not be captured by a system
+                # HTTP proxy. Remote profiles keep the SDK's normal env
+                # behaviour unless they configure an explicit proxy.
+                trust_env=False if local else None,
+                # chat_template_kwargs/strict json_schema are llama.cpp
+                # controls; remote OpenAI-compatible providers may reject them.
+                analysis_controls=local,
             )
 
         return self._openai_client
@@ -542,8 +550,8 @@ class LocalLLMTranslator:
 
         # Fallback: if YAML parsing fails, try to extract any useful content
         # from the response (e.g., the model didn't follow YAML format)
-        logger.warning(f"[LocalLLM] YAML parse failed for single translation, "
-                       f"attempting fallback extraction")
+        logger.warning("[LocalLLM] YAML parse failed for single translation, "
+                       "attempting fallback extraction")
 
         # Try extracting from TRANSLATE_TEXT tags
         match = re.search(
@@ -1182,9 +1190,9 @@ class LocalLLMTranslator:
                 s1 = matched.get('step1', '')[:60]
                 s2 = matched.get('step2', '')[:60]
                 if self.single_step:
-                    _log("INFO", f"  L{entry.line or '?'}: translation=\"{final_text[:60]}\"")
+                    _log("DEBUG", f"  L{entry.line or '?'}: translation=\"{final_text[:60]}\"")
                 else:
-                    _log("INFO", f"  L{entry.line or '?'}: "
+                    _log("DEBUG", f"  L{entry.line or '?'}: "
                          f"literal=\"{s1}\" -> paraphrase=\"{s2}\"")
             if not final_text:
                 # The model returned no usable text for this line. Emitting the

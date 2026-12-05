@@ -13,6 +13,21 @@ def context_mode_from_label(value):
     return 'none'
 
 
+def set_config_values(config_manager, values):
+    """Set several dotted keys, using one atomic write when available.
+
+    Test doubles and older ConfigManager implementations may only expose
+    ``set``; falling back keeps the call sites usable without duplicating the
+    batching decision in every UI surface.
+    """
+    set_many = getattr(config_manager, 'set_many', None)
+    if callable(set_many):
+        set_many(values)
+        return
+    for key, value in values.items():
+        config_manager.set(key, value)
+
+
 def build_translation_config(config_manager, target):
     """Translate-run settings, with the LLM endpoint supplied by `target`.
 
@@ -21,6 +36,9 @@ def build_translation_config(config_manager, target):
     builder spreads it into the config dict the translator reads. Everything
     else is UI-level translation tuning, identical for both backends.
     """
+    def setting(key, default):
+        return config_manager.get(key, default) if config_manager is not None else default
+
     return {
         # Backend selection, concentrated here and in llm_target.
         'api_url': target.api_url,
@@ -28,13 +46,13 @@ def build_translation_config(config_manager, target):
         'api_key': target.api_key,
         'proxy': target.proxy,
         'target': target,
-        'max_tokens': config_manager.get('ui.max_tokens', 16384),
-        'temperature': config_manager.get('ui.temperature', 0.2),
-        'batch_size': config_manager.get('ui.batch_size', 15),
+        'max_tokens': setting('ui.max_tokens', 16384),
+        'temperature': setting('ui.temperature', 0.2),
+        'batch_size': setting('ui.batch_size', 15),
         'max_workers': target.max_workers,
-        'single_step': config_manager.get('ui.single_step', True),
+        'single_step': setting('ui.single_step', True),
         'context_mode': context_mode_from_label(
-            config_manager.get('ui.context_mode', 'none')
+            setting('ui.context_mode', 'none')
         ),
         # Filled from Translation Preflight for each run.  max_tokens is an
         # output cap and must never stand in for the server's input capacity.

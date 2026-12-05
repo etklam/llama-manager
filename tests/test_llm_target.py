@@ -109,6 +109,21 @@ class TestProfilePersistence:
 
         assert active_profile(cm)['id'] == keep
 
+    def test_deleting_active_profile_selects_the_next_one(self, cm):
+        first = upsert_profile(cm, dict(PROFILE))
+        second = upsert_profile(cm, dict(PROFILE, name='Second'))
+        set_active_profile(cm, first)
+
+        delete_profile(cm, first)
+
+        assert cm.get('llm.active_profile_id') == second
+
+    def test_non_dict_profile_entries_are_ignored(self, cm):
+        cm.set('llm.profiles', [PROFILE, 'not a profile'])
+
+        assert [p.get('name') for p in list_profiles(cm)] == ['OpenRouter']
+        assert active_profile(cm) is None
+
 
 class TestModes:
 
@@ -139,6 +154,16 @@ class TestLocalResolution:
     def test_local_target_without_a_model_resolves_empty(self, cm):
         target = resolve_llm_target(cm, lambda: 8080, lambda: '')
         assert target.model == ''  # the preflight/runner reports it, not the resolver
+
+    def test_local_target_uses_an_explicit_lan_host(self, cm):
+        cm.set('server.host', '192.168.1.20')
+        target = resolve_llm_target(cm, lambda: 8081, lambda: 'm')
+        assert target.api_url == 'http://192.168.1.20:8081/v1'
+
+    def test_wildcard_local_host_still_uses_loopback_url(self, cm):
+        cm.set('server.host', '0.0.0.0')
+        target = resolve_llm_target(cm, lambda: 8081, lambda: 'm')
+        assert target.api_url == 'http://localhost:8081/v1'
 
 
 class TestRemoteResolution:
@@ -190,6 +215,16 @@ class TestRemoteResolution:
         assert target.mode == 'remote'
         assert target.api_url == ''
         assert target.model == ''
+
+    def test_remote_mode_with_profiles_but_no_active_id_uses_the_first(self, cm):
+        pid = upsert_profile(cm, dict(PROFILE))
+        set_mode(cm, 'remote')
+
+        target = resolve_llm_target(cm, lambda: 8080, lambda: '')
+
+        assert target.api_url == 'https://openrouter.ai/api/v1'
+        assert target.model == 'provider/model-name'
+        assert SESSION_KEYS.get(pid) == ''
 
 
 class TestNoSecretsInRepr:

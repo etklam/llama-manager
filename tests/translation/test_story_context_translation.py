@@ -696,3 +696,22 @@ def test_compaction_uses_the_same_nested_contract_and_preserves_populated_data()
         assert "at most 320 characters" in prompt
         assert "Empty arrays are allowed" in prompt
         assert "complete JSON object must fit" in prompt
+
+
+def test_blank_alias_cannot_validate_an_invented_character():
+    payload = {
+        "summary": "x",
+        "characters": [{
+            "name": "Invented",
+            "aliases": [" "],
+            "relationship": "speaker",
+        }],
+        "glossary": [],
+        "tone": [],
+        "uncertainties": [],
+    }
+
+    context = story_context_module._parse_context(
+        json.dumps(payload), "先生とアキラ君")
+
+    assert context.characters == ()

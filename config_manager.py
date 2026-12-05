@@ -7,8 +7,8 @@ nested key access, validation, and default config merging.
 
 import json
 import copy
-import os
 import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -59,7 +59,7 @@ DEFAULT_CONFIG = {
         'auto_scroll': True,
         'last_model': '',
         'last_source_lang': 'auto',
-        'last_target_lang': 'zh-cn',
+        'last_target_lang': 'zh-tw',
         'context_mode': 'none'
     },
     'translation': {
@@ -120,6 +120,7 @@ class ConfigManager:
         self.legacy_paths = tuple(Path(path) for path in (legacy_paths or ()))
         self._config: Dict[str, Any] = {}
         self._lock = threading.RLock()
+        self.last_load_error: Optional[str] = None
 
     def load(self) -> Dict[str, Any]:
         """
@@ -147,11 +148,13 @@ class ConfigManager:
                     if legacy_path == self.config_path or not legacy_path.is_file():
                         continue
                     try:
-                        atomic_write_text(
-                            self.config_path,
-                            legacy_path.read_text(encoding='utf-8'),
-                        )
-                    except OSError:
+                        legacy_text = legacy_path.read_text(encoding='utf-8')
+                        # Validate before copying: a corrupt legacy file must
+                        # not be installed as the new writable config and then
+                        # make the next load fail.
+                        json.loads(legacy_text)
+                        atomic_write_text(self.config_path, legacy_text)
+                    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                         # A read-only or incomplete legacy file should not
                         # prevent first launch; defaults are still usable.
                         pass
@@ -182,6 +185,35 @@ class ConfigManager:
             self._config = self._merge_configs(loaded_config, self.default_config)
 
             return self._config
+
+    def load_recovering(self) -> Dict[str, Any]:
+        """Load config, replacing an unreadable file with defaults.
+
+        An invalid config.json must not prevent the application from starting.
+        The bad file is preserved beside the new one for inspection, and the
+        defaults are written atomically so the next start is clean.
+        """
+        try:
+            self.last_load_error = None
+            return self.load()
+        except (json.JSONDecodeError, ValueError, OSError) as error:
+            self.last_load_error = f"{type(error).__name__}: {error}"
+            try:
+                backup = self.config_path.with_name(
+                    f"{self.config_path.name}.broken-{int(time.time())}")
+                if self.config_path.exists():
+                    self.config_path.replace(backup)
+            except OSError:
+                pass
+            with self._lock:
+                self._config = copy.deepcopy(self.default_config)
+                try:
+                    self._save_to_file(self._config)
+                except OSError:
+                    # The application can still run from the in-memory
+                    # defaults; the next successful save will retry.
+                    pass
+                return self._config
 
     def save(self, config: Dict[str, Any]) -> None:
         """
@@ -231,6 +263,20 @@ class ConfigManager:
         # Simple key lookup
         return self._config.get(key, default)
 
+    def _set_nested(self, key: str, value: Any) -> None:
+        """Set one dotted key in the in-memory config. Caller holds the lock."""
+        keys = key.split('.')
+        current = self._config
+
+        for k in keys[:-1]:
+            if k not in current:
+                current[k] = {}
+            elif not isinstance(current[k], dict):
+                current[k] = {}
+            current = current[k]
+
+        current[keys[-1]] = value
+
     def set(self, key: str, value: Any, auto_save: bool = True) -> None:
         """
         Set a configuration value by key.
@@ -247,22 +293,22 @@ class ConfigManager:
             # Load config if not already loaded
             if not self._config:
                 self.load()
+            self._set_nested(key, value)
+            if auto_save:
+                self._save_to_file(self._config)
 
-            # Navigate through nested structure, creating if needed
-            keys = key.split('.')
-            current = self._config
+    def set_many(self, values: Dict[str, Any], auto_save: bool = True) -> None:
+        """Set several dotted keys and write the file at most once.
 
-            for k in keys[:-1]:
-                if k not in current:
-                    current[k] = {}
-                elif not isinstance(current[k], dict):
-                    current[k] = {}
-                current = current[k]
-
-            # Set the final value
-            current[keys[-1]] = value
-
-            # Auto-save if requested
+        Startup paths set a dozen related values (server parameters, all manga
+        fields). Calling set() for each rewrites and fsyncs the whole config
+        every time, which is noticeable on Windows.
+        """
+        with self._lock:
+            if not self._config:
+                self.load()
+            for key, value in values.items():
+                self._set_nested(key, value)
             if auto_save:
                 self._save_to_file(self._config)
 

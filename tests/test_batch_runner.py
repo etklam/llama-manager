@@ -289,6 +289,20 @@ class TestRunFiles:
 # Stop semantics
 # ---------------------------------------------------------------------------
 
+class TestExceptionSafety:
+    def test_exception_from_loop_propagates_after_cleanup(self, runner, transcriber, presenter):
+        """A return inside finally used to swallow worker/UI failures."""
+        transcriber.transcribe.return_value = _completed("/x/a.mp4")
+        presenter.status.side_effect = RuntimeError("UI gone")
+
+        with pytest.raises(RuntimeError, match="UI gone"):
+            runner.run_files(["/x/a.mp4"], _request)
+
+        assert runner.running is False
+        assert runner.stopped is False
+        presenter.finished.assert_called_once_with(stopped=False)
+
+
 class TestStop:
 
     def test_stop_sets_flag(self, runner):

@@ -384,7 +384,19 @@ class TestChunkingPolicy:
     def test_threshold_boundary(self):
         assert decide(30 * 60).chunked is False
         assert decide(30 * 60 + 0.001).chunked is False
-        assert decide(30 * 60 + 0.002).chunked is True
+        # Just over the threshold is still effectively one 30-minute chunk;
+        # chunking it would create a millisecond-long final chunk.
+        assert decide(30 * 60 + 0.002).chunked is False
+        assert decide(30 * 60 + 6).chunked is True
+
+    def test_tiny_final_chunk_is_merged_instead_of_failing_whisper(self):
+        for duration in (1800.002, 3600.0012, 5400.002):
+            plan = decide(duration)
+            if plan.chunked:
+                last = duration - (plan.chunk_count - 1) * plan.chunk_seconds
+                assert last >= 5.0
+            else:
+                assert plan.chunk_count == 1
 
     def test_chunk_size_and_count_come_from_the_plan(self):
         plan = decide(3600.0)

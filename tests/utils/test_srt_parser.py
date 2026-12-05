@@ -548,6 +548,9 @@ class TestOutputPathFor:
         assert out.suffix == ".txt"
 
     def test_windows_backslashes(self):
+        import os
+        if os.name != "nt":
+            pytest.skip("Windows drive-letter semantics require Windows")
         out = Path(output_path_for(r"C:\dir\video.srt", "en", False))
         assert out.parent.drive == "C:"
         assert out.name == "video_English.srt"
@@ -596,6 +599,31 @@ class TestCollapseRepeats:
     def test_multiple_distinct_runs_each_collapsed(self):
         text = "あ" * 10 + " then " + "ね、" * 10
         assert collapse_repeats(text) == "あ... then ね..."
+
+
+class TestFractionalMillisecondsAndBom:
+    def test_short_fraction_is_scaled_not_read_as_milliseconds(self):
+        assert format_time("00:00:01.5") == "00:00:01,500"
+        assert time_to_milliseconds("00:00:01.5") == 1500
+        assert format_time("00:00:01,05") == "00:00:01,050"
+        assert time_to_milliseconds("00:00:01,05") == 1050
+
+    def test_extra_fraction_digits_keep_millisecond_precision(self):
+        assert format_time("00:00:01,2345") == "00:00:01,234"
+
+    def test_bom_without_an_index_line_still_parses(self):
+        srt = "﻿00:00:01,000 --> 00:00:02,000\nHello\n"
+        parsed = parse_srt_from_string(srt)
+        assert len(parsed) == 1
+        assert parsed[0].text == "Hello"
+
+    def test_file_with_bom_parses(self, tmp_path):
+        path = tmp_path / "bom.srt"
+        path.write_text(
+            "﻿1\n00:00:01,000 --> 00:00:02,000\nHello\n",
+            encoding="utf-8",
+        )
+        assert parse_srt_from_file(str(path))[0].text == "Hello"
 
 
 if __name__ == "__main__":

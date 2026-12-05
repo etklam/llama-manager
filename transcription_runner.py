@@ -24,7 +24,6 @@ from utils.srt_parser import parse_srt_from_file
 from whisper_transcription import (
     CancellationToken,
     Cancelled,
-    Completed,
     Failed,
     TranscriptionEvent,
     TranscriptionRequest,
@@ -196,12 +195,12 @@ class TranscriptionRunner:
                 self._presenter.progress(((i + 1) / total) * 100)
         finally:
             stopped = self._stop_requested
-            self.last_report = TranscriptionBatchReport(
+            report = TranscriptionBatchReport(
                 total=total, completed=completed, failed=failed, stopped=stopped)
+            self.last_report = report
             self.reset()
             self._presenter.finished(stopped=stopped)
-            return TranscriptionBatchReport(
-                total=total, completed=completed, failed=failed, stopped=stopped)
+        return report
 
     def run_urls(
         self,

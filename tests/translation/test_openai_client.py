@@ -14,7 +14,7 @@ from openai import APIConnectionError, RateLimitError
 # These imports will FAIL until we create the modules
 from translation.llm_client import LLMClient
 from translation.openai_client import OpenAIClient, RETRY_NUMS
-from translation.transport import ProviderUnavailableError
+from translation.transport import FatalProviderError, ProviderUnavailableError
 
 import httpx
 
@@ -83,6 +83,33 @@ class TestOpenAIClientInitialization:
         assert client.api_key == ''
         assert client.proxy is None
         assert client.timeout == 180.0
+
+    @patch('translation.openai_client.OpenAI')
+    @patch('translation.openai_client.httpx.Client')
+    def test_local_trust_env_false_builds_an_explicit_transport(self, http_client, sdk):
+        OpenAIClient('http://localhost:8080/v1', 'm', trust_env=False)
+
+        assert http_client.call_args.kwargs['trust_env'] is False
+        assert sdk.call_args.kwargs['http_client'] is http_client.return_value
+
+    @patch('translation.openai_client.OpenAI')
+    def test_remote_analysis_controls_are_not_sent(self, mock_openai):
+        sdk = mock_openai.return_value
+        sdk.chat.completions.create.return_value = MagicMock(choices=[MagicMock(
+            message=MagicMock(content='{"summary":"x"}'), finish_reason='stop',
+        )])
+
+        OpenAIClient(
+            'https://api.example.com/v1', 'm', analysis_controls=False,
+        ).complete_analysis(
+            messages=[{'role': 'user', 'content': 'Analyze'}],
+            model='m', max_tokens=768, temperature=0.2,
+            response_schema={'type': 'object'},
+        )
+
+        request = sdk.chat.completions.create.call_args.kwargs
+        assert 'extra_body' not in request
+        assert 'response_format' not in request
 
 
 class TestOpenAIClientComplete:
@@ -432,6 +459,28 @@ class TestAnalysisCompletion:
         assert result.content == (content or '')
         assert result.finish_reason == 'length'
         assert sdk.chat.completions.create.call_count == 1
+
+    @patch('translation.openai_client.OpenAI')
+    def test_rejected_analysis_controls_are_retried_without_them(self, mock_openai):
+        sdk = mock_openai.return_value
+        sdk.chat.completions.create.side_effect = [
+            FatalProviderError('BadRequestError (status 400): unrecognized field'),
+            MagicMock(choices=[MagicMock(
+                message=MagicMock(content='{"summary":"x"}'), finish_reason='stop',
+            )]),
+        ]
+
+        result = OpenAIClient('http://localhost:8080/v1', 'm').complete_analysis(
+            messages=[{'role': 'user', 'content': 'Analyze'}],
+            model='m', max_tokens=768, temperature=0.2,
+            response_schema={'type': 'object'},
+        )
+
+        assert result.content == '{"summary":"x"}'
+        assert sdk.chat.completions.create.call_count == 2
+        retry = sdk.chat.completions.create.call_args_list[-1].kwargs
+        assert 'extra_body' not in retry
+        assert 'response_format' not in retry
 
     @pytest.mark.parametrize('method_name', ['complete', 'complete_with_metadata'])
     @patch('translation.openai_client.OpenAI')

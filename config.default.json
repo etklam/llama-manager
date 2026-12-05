@@ -32,7 +32,7 @@
     "auto_scroll": true,
     "last_model": "",
     "last_source_lang": "auto",
-    "last_target_lang": "zh-cn",
+    "last_target_lang": "zh-tw",
     "context_mode": "none",
     "max_workers": 3
   },
@@ -69,7 +69,7 @@
   },
   "pipeline": {
     "language": "auto",
-    "target_lang": "zh-cn",
+    "target_lang": "zh-tw",
     "replace_original": false
   }
 }

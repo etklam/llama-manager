@@ -137,6 +137,7 @@ class TestProbeServer:
                    return_value=_FakeResponse(payload={})) as mock_get:
             probe_server("http://localhost:8080/v1")
         assert mock_get.call_args[0][0].endswith("/props")
+        assert mock_get.call_args.kwargs["trust_env"] is False
 
 
 class TestLoopbackPinning:

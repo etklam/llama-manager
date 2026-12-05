@@ -825,5 +825,51 @@ class TestAtomicConfigPersistence:
             assert json.load(f)['server']['port'] == 8080
 
 
+class TestConfigRecoveryAndBatching:
+    def test_load_recovering_keeps_bad_file_and_uses_defaults(self, tmp_path):
+        config_file = tmp_path / 'config.json'
+        config_file.write_text('{bad json', encoding='utf-8')
+
+        manager = ConfigManager(str(config_file))
+        config = manager.load_recovering()
+
+        assert config['server']['port'] == 8080
+        assert manager.last_load_error
+        backups = list(tmp_path.glob('config.json.broken-*'))
+        assert len(backups) == 1
+        assert backups[0].read_text(encoding='utf-8') == '{bad json'
+        # A clean, usable file was written for the next start.
+        assert json.loads(config_file.read_text(encoding='utf-8'))['server']['port'] == 8080
+
+    def test_set_many_writes_once(self, tmp_path, monkeypatch):
+        config_file = tmp_path / 'config.json'
+        manager = ConfigManager(str(config_file))
+        manager.load()
+
+        calls = []
+        monkeypatch.setattr(manager, '_save_to_file', lambda config: calls.append(config))
+        manager.set_many({
+            'server.port': 9090,
+            'ui.theme': 'light',
+            'server.parallel': 2,
+        })
+
+        assert manager.get('server.port') == 9090
+        assert manager.get('ui.theme') == 'light'
+        assert manager.get('server.parallel') == 2
+        assert len(calls) == 1
+
+    def test_invalid_legacy_file_is_not_imported(self, tmp_path):
+        legacy = tmp_path / 'legacy.json'
+        legacy.write_text('{broken', encoding='utf-8')
+        target = tmp_path / 'data' / 'config.json'
+
+        manager = ConfigManager(str(target), legacy_paths=[str(legacy)])
+        config = manager.load()
+
+        assert config['server']['port'] == 8080
+        assert target.exists()
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "--tb=short"])

@@ -50,6 +50,8 @@ class OpenAIClient:
         sleep_fn: Optional[Callable[[float], None]] = None,
         clock_fn: Optional[Callable[[], float]] = None,
         redact_errors: bool = False,
+        trust_env: Optional[bool] = None,
+        analysis_controls: bool = True,
     ):
         """
         Initialize the OpenAI client adapter.
@@ -67,6 +69,13 @@ class OpenAIClient:
                 attribute between runs).
             sleep_fn: Backoff waiter (injectable fake clock for tests).
             clock_fn: Elapsed-time clock (injectable fake for tests).
+            trust_env: Whether httpx may read proxy/certificate environment
+                variables. ``False`` is required for a local llama-server so
+                an HTTP_PROXY cannot capture loopback traffic.
+            analysis_controls: Whether analysis requests may send
+                llama.cpp-specific controls (``chat_template_kwargs`` and a
+                strict JSON schema). Remote OpenAI-compatible providers often
+                reject them; local llama-server builds understand them.
         """
         self.redact_errors = redact_errors
         self.api_url = api_url
@@ -74,6 +83,8 @@ class OpenAIClient:
         self.api_key = api_key
         self.proxy = proxy
         self.timeout = timeout
+        self.trust_env = trust_env
+        self.analysis_controls = analysis_controls
         self.cancel_check = cancel_check
         self.stats = TransportStats()
         self._sleep = sleep_fn or time.sleep
@@ -96,6 +107,15 @@ class OpenAIClient:
             client_kwargs['http_client'] = httpx.Client(
                 proxy=self.proxy,
                 timeout=httpx.Timeout(self.timeout, connect=30.0),
+                trust_env=True if trust_env is None else trust_env,
+            )
+            self._owns_http_client = True
+        elif trust_env is False:
+            # Own the transport so environment proxy settings cannot route a
+            # localhost llama-server request through a system proxy.
+            client_kwargs['http_client'] = httpx.Client(
+                timeout=httpx.Timeout(self.timeout, connect=30.0),
+                trust_env=False,
             )
             self._owns_http_client = True
 
@@ -125,7 +145,7 @@ class OpenAIClient:
 
     def _counted_dispatch(self, kwargs: dict):
         """One logical request through the transport retry policy."""
-        self.stats.logical_requests += 1
+        self.stats.record_logical()
         client = self._get_client()
         return request_with_retry(
             lambda: client.chat.completions.create(**kwargs),
@@ -218,20 +238,54 @@ class OpenAIClient:
         Supporting llama-server templates honor this per-request control.
         Other completion callers retain their existing template settings, and
         a template that ignores the control still faces strict length checks.
+
+        ``analysis_controls`` is False for remote profiles: an OpenAI-compatible
+        provider may reject the llama.cpp-only ``chat_template_kwargs`` field or
+        the strict JSON schema. If a local build does not advertise the schema
+        either, the 400/422 rejection is retried once without the controls so
+        the JSON prompt and local validation still have a chance to work.
         """
-        return self._request_completion(
-            messages=messages,
-            model=model,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            allow_empty_length=True,
-            extra_body={'chat_template_kwargs': {'enable_thinking': False}},
-            response_format=(
-                {'type': 'json_schema', 'json_schema': {
-                    'name': 'story_context', 'strict': True, 'schema': response_schema,
-                }} if response_schema is not None else None
-            ),
+        controls = self.analysis_controls
+        extra_body = (
+            {'chat_template_kwargs': {'enable_thinking': False}}
+            if controls else None
         )
+        response_format = (
+            {'type': 'json_schema', 'json_schema': {
+                'name': 'story_context', 'strict': True, 'schema': response_schema,
+            }} if controls and response_schema is not None else None
+        )
+        try:
+            return self._request_completion(
+                messages=messages,
+                model=model,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                allow_empty_length=True,
+                extra_body=extra_body,
+                response_format=response_format,
+            )
+        except transport.FatalProviderError as error:
+            if not controls:
+                raise
+            message = str(error).lower()
+            rejected_controls = any(marker in message for marker in (
+                '400', '422', 'unrecognized', 'unsupported', 'unknown',
+                'invalid',
+            ))
+            if not rejected_controls:
+                raise
+            logger.warning(
+                '[OpenAIClient] analysis controls were rejected; retrying '
+                'without chat_template_kwargs/response_format'
+            )
+            return self._request_completion(
+                messages=messages,
+                model=model,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                allow_empty_length=True,
+            )
 
     def _request_completion(
         self,

@@ -158,33 +158,49 @@ def _run_process(
     def read_output() -> None:
         if process.stdout is None:
             return
-        for raw_line in iter(process.stdout.readline, ""):
-            line = raw_line.rstrip()
-            if line:
-                lines.append(line)
-                emit(TranscriptionEvent(stage, "diagnostic", message=line))
+        try:
+            for raw_line in iter(process.stdout.readline, ""):
+                line = raw_line.rstrip()
+                if line:
+                    lines.append(line)
+                    emit(TranscriptionEvent(stage, "diagnostic", message=line))
+        except (OSError, ValueError):
+            # The main thread may close the pipe during cancellation.
+            pass
 
     reader = threading.Thread(target=read_output, daemon=True)
     reader.start()
 
-    while process.poll() is None:
-        if cancellation.cancelled:
-            _terminate_process(process)
-            reader.join(timeout=1)
-            raise _ProcessCancelled()
-        time.sleep(0.05)
+    try:
+        while process.poll() is None:
+            if cancellation.cancelled:
+                _terminate_process(process)
+                reader.join(timeout=1)
+                raise _ProcessCancelled()
+            time.sleep(0.05)
 
-    reader.join(timeout=1)
-    if cancellation.cancelled:
-        raise _ProcessCancelled()
-    tool_error = next(
-        (line for line in lines if line.lower().startswith("error:")), None)
-    if tool_error:
-        raise RuntimeError(tool_error)
-    if process.returncode != 0:
-        detail = lines[-1] if lines else f"process exited with code {process.returncode}"
-        raise RuntimeError(detail)
-    return "\n".join(lines)
+        reader.join(timeout=1)
+        if cancellation.cancelled:
+            raise _ProcessCancelled()
+        if process.returncode != 0:
+            # Prefer an explicit error line; fall back to the last output so a
+            # silent failure still reports something actionable.
+            detail = next(
+                (line for line in lines
+                 if line.lower().startswith("error:")),
+                None,
+            ) or (lines[-1] if lines else
+                  f"process exited with code {process.returncode}")
+            raise RuntimeError(detail)
+        return "\n".join(lines)
+    finally:
+        # The reader thread is done or about to be; release the pipe instead
+        # of waiting for garbage collection.
+        try:
+            if process.stdout is not None:
+                process.stdout.close()
+        except (OSError, ValueError):
+            pass
 
 
 def _detect_hwaccel_args(ffmpeg_path: str = "ffmpeg") -> List[str]:

@@ -8,7 +8,6 @@ Adapted from pyvideotrans for use in llama-manager.
 """
 
 import re
-import copy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional
@@ -80,6 +79,23 @@ def collapse_repeats(text: str, marker: str = '...') -> str:
     return _REPEAT_RE.sub(lambda m: m.group('unit') + marker, text)
 
 
+def _fraction_to_milliseconds(raw: str) -> int:
+    """Read a fractional-second field as milliseconds.
+
+    SRT normally writes three digits, but some tools write one or two
+    (``.5`` means 500ms, not 5ms). Extra digits are truncated to millisecond
+    precision.
+    """
+    digits = re.sub(r'\D', '', raw or '')
+    if not digits:
+        return 0
+    if len(digits) == 1:
+        return int(digits) * 100
+    if len(digits) == 2:
+        return int(digits) * 10
+    return int(digits[:3])
+
+
 def format_time(s_time: str = "", separate: str = ',') -> str:
     """
     Normalize various time formats to standard SRT format (HH:MM:SS,mmm).
@@ -89,6 +105,7 @@ def format_time(s_time: str = "", separate: str = ',') -> str:
     - With dots: 00:00:01.000
     - Without leading zeros: 0:0:1,0
     - With extra padding: 001:02:03,999
+    - Short fractions: 00:00:01.5 (500 milliseconds)
 
     Args:
         s_time: Time string to normalize
@@ -100,7 +117,8 @@ def format_time(s_time: str = "", separate: str = ',') -> str:
     if not s_time.strip():
         return f'00:00:00{separate}000'
 
-    hou, min, sec, ms = 0, 0, 0, 0
+    hou, min, sec = 0, 0, 0
+    ms = 0
 
     tmp = s_time.strip().split(':')
     if len(tmp) >= 3:
@@ -111,18 +129,17 @@ def format_time(s_time: str = "", separate: str = ',') -> str:
         sec = tmp[0].strip()
 
     if re.search(r',|\.', str(sec)):
-        t = re.split(r',|\.', str(sec))
-        sec = t[0].strip()
-        ms = t[1].strip() if len(t) > 1 else '0'
-    else:
-        ms = 0
+        sec_part, fraction = re.split(r',|\.', str(sec), maxsplit=1)
+        sec = sec_part.strip()
+        ms = _fraction_to_milliseconds(fraction)
 
-    hou = f'{int(hou):02}'[-2:]
-    min = f'{int(min):02}'[-2:]
-    sec = f'{int(sec):02}'
-    ms = f'{int(ms):03}'[-3:]
-
-    return f"{hou}:{min}:{sec}{separate}{ms}"
+    total_ms = (
+        int(hou) * 3600000
+        + int(min) * 60000
+        + int(sec) * 1000
+        + ms
+    )
+    return _ms_to_time_string(ms=total_ms, sepflag=separate)
 
 
 def time_to_milliseconds(time_str: str) -> int:
@@ -206,6 +223,9 @@ def parse_srt_from_string(srt_string: str) -> List[Cue]:
         - end_time: End time in milliseconds (int)
         - text: Subtitle text (str)
     """
+    # A UTF-8 BOM before the first timestamp (no sequence-number line) would
+    # otherwise prevent re.match from seeing the timestamp pattern.
+    srt_string = srt_string.lstrip('\ufeff')
     if not srt_string.strip():
         return []
 
@@ -222,10 +242,14 @@ def parse_srt_from_string(srt_string: str) -> List[Cue]:
             end_time_groups = time_match.groups()[4:8]
 
             def parse_time(time_groups):
-                h, m, s, ms = time_groups
-                ms = ms.replace(',', '').replace('.', '') if ms else "0"
+                h, m, s, fraction = time_groups
                 try:
-                    return int(h) * 3600000 + int(m) * 60000 + int(s) * 1000 + int(ms)
+                    return (
+                        int(h) * 3600000
+                        + int(m) * 60000
+                        + int(s) * 1000
+                        + _fraction_to_milliseconds(fraction)
+                    )
                 except (ValueError, TypeError):
                     return None
 
@@ -316,19 +340,18 @@ def parse_srt_from_file(srt_file: str) -> List[Cue]:
 
     content = ""
 
-    # Try UTF-8 first
-    try:
-        with open(file_path, 'r', encoding='utf-8') as f:
-            content = f.read().strip()
-    except UnicodeDecodeError:
-        # Fall back to GBK encoding
+    # utf-8-sig accepts plain UTF-8 and strips a BOM if present.
+    for encoding in ('utf-8-sig', 'gbk'):
         try:
-            with open(file_path, 'r', encoding='gbk') as f:
+            with open(file_path, 'r', encoding=encoding) as f:
                 content = f.read().strip()
+            break
         except UnicodeDecodeError:
-            # If both fail, try with errors='ignore'
-            with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                content = f.read().strip()
+            continue
+    else:
+        # Last resort: keep what is decodable rather than failing the file.
+        with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
+            content = f.read().strip()
 
     return parse_srt_from_string(content)
 

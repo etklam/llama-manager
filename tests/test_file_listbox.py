@@ -57,6 +57,15 @@ class TestAdd:
         assert added == 2
         assert m.files == ["/tmp/a.srt", "/tmp/b.srt", "/tmp/c.txt"]
 
+    def test_add_many_notifies_once(self):
+        events = []
+        m = FileListboxModel(SUPPORTED_SUBTITLE, on_change=lambda: events.append(1))
+
+        added = m.add_many([f"/tmp/{i}.srt" for i in range(200)])
+
+        assert added == 200
+        assert events == [1]
+
 
 # ---------------------------------------------------------------------------
 # add_directory() — recursive scan via scan_directory()

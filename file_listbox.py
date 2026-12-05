@@ -62,10 +62,20 @@ class FileListboxModel:
         return True
 
     def add_many(self, paths: Sequence[str]) -> int:
+        """Add several files with one change notification.
+
+        Calling add() for every file rebuilt the Tk listbox once per file, so
+        adding a large folder was quadratic and reset the user's selection for
+        each item.
+        """
         added = 0
-        for p in paths:
-            if self.add(p):
-                added += 1
+        for filepath in paths:
+            if filepath in self._files or not self.is_supported(filepath):
+                continue
+            self._files.append(filepath)
+            added += 1
+        if added:
+            self._notify()
         return added
 
     def add_dropped(self, raw_data: str) -> int:
@@ -203,9 +213,19 @@ class FileListbox(ttk.Frame):
 
     def _on_model_changed(self) -> None:
         # ponytail: model is single source of truth, rebuild listbox each change.
+        old_files = self.model.files
+        selected = {
+            old_files[index]
+            for index in self._listbox.curselection()
+            if index < len(old_files)
+        }
+        scroll = self._listbox.yview()[0]
         self._listbox.delete(0, tk.END)
-        for f in self.model.files:
-            self._listbox.insert(tk.END, Path(f).name)
+        for index, filepath in enumerate(self.model.files):
+            self._listbox.insert(tk.END, Path(filepath).name)
+            if filepath in selected:
+                self._listbox.selection_set(index)
+        self._listbox.yview_moveto(scroll)
         self._render_hint()
         if self._user_on_change is not None:
             self._user_on_change()

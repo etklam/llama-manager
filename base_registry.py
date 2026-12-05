@@ -29,6 +29,21 @@ class BaseModelRegistry:
     def _is_scan_candidate(self, filepath: Path) -> bool:
         return True
 
+    def _configured_models(self) -> list:
+        """Return stored models without trusting the config's shape.
+
+        A hand-edited (or older) config may store ``"models": []`` or a string.
+        Treating that as an empty list keeps the UI usable instead of crashing
+        in ``.get()`` during startup.
+        """
+        data = self.config_manager.get(self.config_key, {})
+        if not isinstance(data, dict):
+            return []
+        models = data.get("models", [])
+        if not isinstance(models, list):
+            return []
+        return [model for model in models if isinstance(model, dict)]
+
     def scan(self) -> tuple:
         self.last_scan_error = None
         if not self.scan_dir.exists():
@@ -43,7 +58,7 @@ class BaseModelRegistry:
             if self._is_scan_candidate(path)
         ]
 
-        current_models = self.config_manager.get(self.config_key, {}).get("models", [])
+        current_models = self._configured_models()
         models_to_keep = []
         removed_count = 0
 
@@ -65,12 +80,17 @@ class BaseModelRegistry:
         return models_to_keep, added_count, removed_count
 
     def list_models(self) -> list:
-        return self.config_manager.get(self.config_key, {}).get("models", [])
+        return self._configured_models()
 
     def add_model(self, path: str) -> dict:
         filepath = Path(path)
         model_info = self._build_model_info(filepath)
-        models_data = self.list_models()
+        # Re-selecting an existing path updates its entry instead of adding a
+        # second row with the same name/path.
+        models_data = [
+            model for model in self.list_models()
+            if model.get("path") != str(filepath)
+        ]
         models_data.append(model_info)
         self.config_manager.set(self.config_key, {"models": models_data})
         return model_info
@@ -79,7 +99,7 @@ class BaseModelRegistry:
     def find_model_path(models: list, name: str) -> Optional[str]:
         """Return the stored path of the named model in a model list, or None."""
         for model in models:
-            if model.get("name") == name:
+            if isinstance(model, dict) and model.get("name") == name:
                 return model.get("path")
         return None
 

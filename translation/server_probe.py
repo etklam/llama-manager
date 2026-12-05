@@ -105,7 +105,10 @@ def probe_server(api_url: str, timeout: float = PROBE_TIMEOUT) -> ServerInfo:
     limits = httpx.Timeout(timeout, connect=PROBE_CONNECT_TIMEOUT)
 
     try:
-        response = httpx.get(_request_url(url), timeout=limits)
+        # A localhost probe must not be routed through a system HTTP proxy.
+        # trust_env=True is the httpx default and can turn a healthy local
+        # server into an unreachable preflight when HTTP_PROXY is set.
+        response = httpx.get(_request_url(url), timeout=limits, trust_env=False)
     except Exception as exc:  # connection refused, DNS, timeout, ...
         return ServerInfo(
             reachable=False,

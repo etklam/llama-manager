@@ -317,7 +317,11 @@ class StoryContextAnalyzer:
         if self._progress:
             self._progress(len(cues), len(cues), "整理背景")
         if self._log:
-            self._log("INFO", f"Story context: {context.serialize()}")
+            # The full context is source-derived material; keep it out of the
+            # normal log history and show only its size.
+            self._log(
+                "DEBUG",
+                f"Story context ready ({len(context.serialize())} chars)")
         return context
 
     def _analyze_chunk(self, chunk, target_language, source_text):
@@ -737,7 +741,15 @@ def _string_items(value, field: str, item_limit: int) -> Tuple[str, ...]:
         raise StoryContextError(
             f"{field} must be an array with at most {item_limit} items"
         )
-    return tuple(_bounded_string(item, field, _MAX_ITEM_CHARS) for item in value if item != "")
+    items = []
+    for item in value:
+        text = _bounded_string(item, field, _MAX_ITEM_CHARS)
+        # Strip before filtering: a whitespace-only alias becomes "" and
+        # `"" in source_text` is always true, which would let an invented
+        # character name pass the verbatim-source check.
+        if text:
+            items.append(text)
+    return tuple(items)
 
 
 def _object_items(value, field: str, item_limit: int) -> Tuple[dict, ...]:

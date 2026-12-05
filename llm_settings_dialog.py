@@ -12,7 +12,8 @@ from ui_kit import ActionBar, FieldGrid, Section
 from ui_theme import theme
 from ui_tokens import SPACE
 from llm_target import (
-    SESSION_KEYS, list_profiles, new_profile_id, upsert_profile, delete_profile,
+    SESSION_KEYS, list_profiles, new_profile_id, set_active_profile,
+    upsert_profile, delete_profile,
 )
 
 
@@ -30,6 +31,11 @@ class LLMSettingsDialog(tk.Toplevel):
         self._on_change = on_change or (lambda: None)
         self._profiles = {p.get('id', ''): p for p in list_profiles(config_manager)}
         self._selected_id = ''
+        # Distinguish "the form was loaded" from "the user edited the key".
+        # Saving a profile must not wipe an in-memory session key just because
+        # the field was cleared for display.
+        self._session_key_dirty = False
+        self._loading_key = False
 
         self._create_ui()
         self._reload_list(select_first=True)
@@ -96,14 +102,18 @@ class LLMSettingsDialog(tk.Toplevel):
         self._session_key_entry = ttk.Entry(
             key_cell, textvariable=self._session_key_var, show='*')
         self._session_key_entry.pack(side=tk.LEFT, fill="x", expand=True)
+        self._session_key_var.trace_add("write", self._on_session_key_edited)
         self._session_key_status = ttk.Label(key_cell, text="",
                                              style="Muted.TLabel")
         self._session_key_status.pack(side=tk.LEFT, padx=(SPACE["snug"], 0))
+        ttk.Button(key_cell, text="清除", style="Ghost.TButton",
+                   command=self._clear_session_key).pack(
+            side=tk.LEFT, padx=(SPACE["snug"], 0))
 
         ttk.Label(form.body, style="Micro.TLabel", wraplength=420,
                   justify="left",
                   text="此欄優先於環境變數；不會存檔，關閉程式即失效。"
-                       "留空並按儲存可清除本次工作階段的金鑰。").grid(
+                       "按「清除」可移除本次工作階段的金鑰。").grid(
             row=1, column=0, sticky="w", pady=(SPACE["snug"], 0))
 
         actions = ActionBar(self)
@@ -141,7 +151,12 @@ class LLMSettingsDialog(tk.Toplevel):
         profile = self._profiles.get(pid, {})
         for key, var in self._vars.items():
             var.set(str(profile.get(key, '') or ''))
-        self._session_key_var.set('')
+        self._loading_key = True
+        try:
+            self._session_key_var.set('')
+        finally:
+            self._loading_key = False
+        self._session_key_dirty = False
         self._session_key_status.config(
             text="已設定 (僅本次執行)" if SESSION_KEYS.is_set(pid) else "")
 
@@ -150,7 +165,27 @@ class LLMSettingsDialog(tk.Toplevel):
         for var in self._vars.values():
             var.set('')
         self._vars['max_workers'].set('3')
-        self._session_key_var.set('')
+        self._loading_key = True
+        try:
+            self._session_key_var.set('')
+        finally:
+            self._loading_key = False
+        self._session_key_dirty = False
+        self._session_key_status.config(text='')
+
+    def _on_session_key_edited(self, *_args):
+        if not self._loading_key:
+            self._session_key_dirty = True
+
+    def _clear_session_key(self):
+        if self._selected_id:
+            SESSION_KEYS.set(self._selected_id, '')
+        self._loading_key = True
+        try:
+            self._session_key_var.set('')
+        finally:
+            self._loading_key = False
+        self._session_key_dirty = False
         self._session_key_status.config(text='')
 
     def _new_profile(self):
@@ -189,13 +224,17 @@ class LLMSettingsDialog(tk.Toplevel):
             profile[key] = var.get()
         pid = upsert_profile(self._config, profile)
 
-        session_key = self._session_key_var.get()
-        SESSION_KEYS.set(pid, session_key)
-        # An explicit clear (empty field on a profile that had a session key)
-        # falls back to the environment variable — which is the point of the
-        # field being empty rather than absent.
+        # Only a deliberate edit changes the session credential. Loading a
+        # profile clears the masked field for display, and saving an unrelated
+        # field such as the name must not wipe the key.
+        if self._session_key_dirty:
+            SESSION_KEYS.set(pid, self._session_key_var.get())
+            self._session_key_dirty = False
         self._session_key_status.config(
             text="已設定 (僅本次執行)" if SESSION_KEYS.is_set(pid) else "")
+
+        if not self._config.get('llm.active_profile_id', ''):
+            set_active_profile(self._config, pid)
 
         self._selected_id = pid
         self._profiles[pid] = next(

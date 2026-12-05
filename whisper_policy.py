@@ -22,6 +22,10 @@ from config_manager import ConfigManager
 CONFIG_KEY = "whisper.chunk_long_audio"
 CHUNK_SECONDS = 30 * 60
 _CHUNK_TIME_EPSILON = 0.001
+# A final chunk shorter than this is an artifact of rounding just past a
+# 30-minute multiple, not useful audio. whisper-cli can return no speech for
+# it, which would fail the whole transcription.
+MIN_FINAL_CHUNK_SECONDS = 5.0
 
 SKIP_EXISTING_KEY = "whisper.skip_existing_srt"
 
@@ -55,6 +59,13 @@ def decide(duration_seconds: float) -> ChunkPlan:
                 (duration_seconds - _CHUNK_TIME_EPSILON) / CHUNK_SECONDS
             ),
         )
+        if chunk_count > 1:
+            final_chunk = duration_seconds - (chunk_count - 1) * CHUNK_SECONDS
+            if final_chunk < MIN_FINAL_CHUNK_SECONDS:
+                # Merge the rounding artifact into the previous chunk.
+                chunk_count -= 1
+        if chunk_count == 1:
+            return ChunkPlan(False, CHUNK_SECONDS, 1)
         return ChunkPlan(True, CHUNK_SECONDS, chunk_count)
     return ChunkPlan(False, CHUNK_SECONDS, 1)
 
