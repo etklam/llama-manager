@@ -90,7 +90,7 @@ def test_single_translation_rejects_empty_or_unfinished_structured_response(repl
 @pytest.mark.parametrize('failure', ['translation', 'story_schema'])
 def test_failed_translation_preserves_existing_files(tmp_path, route, replace_original, failure):
     from pipeline_runner import PipelineRunner
-    from subtitle_tab import SubtitleTranslationTab
+    from translation_runner import TranslationRunner
     from utils.srt_parser import output_path_for
 
     source = tmp_path / 'source.srt'
@@ -115,11 +115,8 @@ def test_failed_translation_preserves_existing_files(tmp_path, route, replace_or
         expected_error = 'L1'
 
     if route == 'subtitle':
-        caller = object.__new__(SubtitleTranslationTab)
-        caller._translator = translator
-        caller._log = Mock()
-        caller._on_progress = Mock()
-        caller._stop_requested = False
+        presenter = Mock()
+        caller = TranslationRunner(presenter=presenter)
     else:
         caller = object.__new__(PipelineRunner)
         caller._config_manager = NoneConfig()
@@ -133,8 +130,8 @@ def test_failed_translation_preserves_existing_files(tmp_path, route, replace_or
 
     with pytest.raises(RuntimeError, match=expected_error):
         if route == 'subtitle':
-            SubtitleTranslationTab._translate_file(
-                caller, translator, str(source), 'zh-tw',
+            caller.translate_file(
+                translator, str(source), 'zh-tw',
                 replace_original=replace_original)
         else:
             caller._translate_file(str(source), 'zh-tw',
@@ -143,7 +140,7 @@ def test_failed_translation_preserves_existing_files(tmp_path, route, replace_or
     assert source.read_text(encoding='utf-8') == original
     assert client.complete.call_count == 2
     if route == 'subtitle':
-        assert not any(call.args[0] == 'SUCCESS' for call in caller._log.call_args_list)
-        assert not any(call.args[-1] == 'completed' for call in caller._on_progress.call_args_list)
+        assert not any(call.args[0] == 'SUCCESS' for call in presenter.log.call_args_list)
+        assert not any(call.args[3] == 'completed' for call in presenter.progress.call_args_list)
     else:
         assert not any(call.args[0].startswith('Saved:') for call in caller._on_progress.call_args_list)

@@ -101,31 +101,25 @@ class TestTranslateFullText:
         assert client.calls == []
 
 
-class TestSubtitleTabTxtAndOutputIntegrity:
-    """The tab's entry point: routing, rejection, and protected commits."""
+class TestSubtitleRunnerTxtAndOutputIntegrity:
+    """The runner's entry point: routing, rejection, and protected commits."""
 
-    def _make_tab(self, tmp_path, translator):
-        from subtitle_tab import SubtitleTranslationTab
-        tab = object.__new__(SubtitleTranslationTab)
-        tab._translator = translator
-        tab._log = Mock()
-        tab._on_progress = Mock()
-        tab._stop_requested = False
-        tab._tmp_path = tmp_path
-        return tab
+    def _make_runner(self):
+        from translation_runner import TranslationRunner
+        presenter = Mock()
+        runner = TranslationRunner(presenter=presenter)
+        return runner, presenter
 
     def test_txt_file_routes_through_full_text_not_recovery(self, tmp_path):
-        from subtitle_tab import SubtitleTranslationTab
         source = tmp_path / 'doc.txt'
         source.write_text('Hello document', encoding='utf-8')
 
         client = MetadataClient(CompletionResult(
             '- id: 1\n  translation: 你好文件', 'stop'))
         translator = _translator(client)
-        tab = self._make_tab(tmp_path, translator)
+        runner, _presenter = self._make_runner()
 
-        SubtitleTranslationTab._translate_file(
-            tab, translator, str(source), 'zh-tw')
+        runner.translate_file(translator, str(source), 'zh-tw')
 
         out = tmp_path / output_path_for(str(source), 'zh-tw', False)
         assert out.name == 'doc_Traditional Chinese.txt'
@@ -133,67 +127,56 @@ class TestSubtitleTabTxtAndOutputIntegrity:
         assert len(client.calls) == 1
 
     def test_length_stopped_txt_writes_no_output(self, tmp_path):
-        from subtitle_tab import SubtitleTranslationTab
         source = tmp_path / 'doc.txt'
         source.write_text('Hello document', encoding='utf-8')
 
         client = MetadataClient(CompletionResult(
             '- id: 1\n  translation: 部分', 'length'))
         translator = _translator(client)
-        tab = self._make_tab(tmp_path, translator)
+        runner, presenter = self._make_runner()
 
         with pytest.raises(TranslationIncompleteError):
-            SubtitleTranslationTab._translate_file(
-                tab, translator, str(source), 'zh-tw')
+            runner.translate_file(translator, str(source), 'zh-tw')
 
         assert not (tmp_path / 'doc_Traditional Chinese.txt').exists()
         assert not any(call.args[0] == 'SUCCESS'
-                       for call in tab._log.call_args_list)
+                       for call in presenter.log.call_args_list)
 
     def test_invalid_nonempty_srt_with_zero_cues_is_rejected(self, tmp_path):
-        """Corrupt input must fail loudly, never publish an empty 'success'.
-
-        With Replace original this used to overwrite the source file with
-        an empty SRT and log Saved.
-        """
-        from subtitle_tab import SubtitleTranslationTab
+        """Corrupt input must fail loudly, never publish an empty 'success'."""
         source = tmp_path / 'broken.srt'
         original = 'not a subtitle file, just prose'
         source.write_text(original, encoding='utf-8')
 
-        tab = self._make_tab(tmp_path, Mock())
+        runner, _presenter = self._make_runner()
 
         with pytest.raises(RuntimeError, match='no valid subtitle cues'):
-            SubtitleTranslationTab._translate_file(
-                tab, Mock(), str(source), 'zh-tw', replace_original=True)
+            runner.translate_file(Mock(), str(source), 'zh-tw', replace_original=True)
 
         # The original file is untouched.
         assert source.read_text(encoding='utf-8') == original
 
     def test_stop_landing_before_commit_publishes_nothing(self, tmp_path):
         """A Stop between the last response and the write suppresses output."""
-        from subtitle_tab import SubtitleTranslationTab
         source = tmp_path / 'a.srt'
         source.write_text(
             '1\n00:00:00,000 --> 00:00:01,000\nHello\n', encoding='utf-8')
 
-        tab = self._make_tab(tmp_path, None)
-        tab._stop_requested = False
+        runner, presenter = self._make_runner()
 
         class StopAfterTranslate:
             def translate_srt(self, *args, **kwargs):
                 translated = [
                     Cue(line=1, start_time=0, end_time=1000, text='你好')]
-                tab._stop_requested = True  # Stop lands right here
+                runner.stop()  # Stop lands right here
                 return translated
 
         translator = StopAfterTranslate()
 
-        SubtitleTranslationTab._translate_file(
-            tab, translator, str(source), 'zh-tw')
+        runner.translate_file(translator, str(source), 'zh-tw')
 
         assert not (tmp_path / 'a_Traditional Chinese.srt').exists()
-        logged = ' '.join(str(c.args[-1]) for c in tab._log.call_args_list)
+        logged = ' '.join(str(c.args[-1]) for c in presenter.log.call_args_list)
         # Neither the success path nor a half-published output happened.
         assert 'Saved' not in logged
         assert 'cancelled before commit' not in logged.lower()

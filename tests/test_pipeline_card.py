@@ -1,169 +1,181 @@
-"""Headless tests for PipelineCard log routing and model resolution."""
+"""PySide6 UI tests for ui_qt.pipeline_page.PipelinePage."""
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, patch
 
-from pipeline_card import PipelineCard
-from pipeline_runner import PipelineRunner
-from translation.preflight import PreflightPlan
-from translation.server_probe import ServerInfo
+import pytest
+from PySide6.QtWidgets import QApplication, QMessageBox
 
-
-def _make_card():
-    card = object.__new__(PipelineCard)
-    card._on_log = Mock()
-    card._on_debug_log = Mock()
-    card._pipe_status = Mock()
-    card._pending_count = Mock()
-    card._completed_count = Mock()
-    card._pipe_files = []
-    card._completed_files = []
-    card._completed_listbox = Mock()
-
-    toplevel = Mock()
-    toplevel.after = lambda delay, fn: fn()
-    card.winfo_toplevel = lambda: toplevel
-    return card
+from asr_target import BACKEND_QWEN3_ASR_API, BACKEND_WHISPER_CLI, set_asr_backend
+from config_manager import ConfigManager
+from llm_target import MODE_LOCAL, MODE_REMOTE, set_mode
+from ui_helpers import CHANNEL_PIPELINE, log_bus, run_bus
+from ui_qt.pipeline_page import PipelinePage
 
 
-def test_failed_pipeline_is_not_reported_as_all_done():
-    card = _make_card()
-    card._pipe_start_btn = Mock()
-    card._pipe_stop_btn = Mock()
-    card._pipeline_runner = Mock(failed_files=1, startup_error=None)
-    card._update_pipeline_done(False)
-    card._pipe_status.set.assert_called_with(
-        "error", "1 個檔案失敗 — 詳見日誌")
+@pytest.fixture(scope="module")
+def qt_app():
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    return app
 
 
-def test_startup_error_remains_visible_instead_of_stopped():
-    card = _make_card()
-    card._pipe_start_btn = Mock()
-    card._pipe_stop_btn = Mock()
-    card._pipeline_runner = Mock(startup_error='HTTP 401', failed_files=0)
-    card._update_pipeline_done(False)
-    card._pipe_status.set.assert_called_with(
-        "error", "無法啟動：HTTP 401")
+def _make_config(tmp_path: Path) -> ConfigManager:
+    cfg = tmp_path / "config.json"
+    cfg.write_text("{}", encoding="utf-8")
+    cm = ConfigManager(config_path=cfg)
+    cm.load()
+    return cm
 
 
-def test_pipeline_step_emits_once_on_pipeline_log_callback():
-    """Debug subscribes to the bus, so a second callback duplicates the line."""
-    card = _make_card()
-
-    card._pipeline_step("Translating a.srt: 10/20")
-
-    card._on_log.assert_called_once_with("INFO", "Translating a.srt: 10/20")
-    card._on_debug_log.assert_not_called()
-
-
-def test_pipeline_error_updates_status_in_red_without_duplicate_log():
-    card = _make_card()
-
-    card._pipeline_step("Error: llama-server not reachable")
-
-    card._pipe_status.set.assert_called_once_with(
-        "error", "Error: llama-server not reachable")
-    card._on_log.assert_called_once()
-    card._on_debug_log.assert_not_called()
-
-
-def test_unreachable_preflight_emits_one_pipeline_log_line():
-    """The progress callback already publishes the preflight error to the log."""
-    card = _make_card()
-    config = Mock()
-    config.get.return_value = 3
-    message = (
-        "llama-server 未回應 (http://localhost:8080/props): "
-        "ReadError: [WinError 10054]\n"
-        "請先在 Server 分頁啟動伺服器並等模型載入完成。"
-    )
-    runner = PipelineRunner(
-        config_manager=config,
-        get_port=lambda: 8080,
-        get_current_model=lambda: "test-model",
-        resolve_whisper_model_path=lambda model_dir, name: name,
-        get_whisper_models=lambda: [],
-        on_log=lambda msg: card._on_log("INFO", msg),
-        on_progress=card._pipeline_step,
-        on_done=Mock(),
+def _make_page(cm: ConfigManager, *, server_running: bool = False, asr_running: bool = False,
+               whisper_models: list | None = None) -> PipelinePage:
+    return PipelinePage(
+        config_manager=cm,
+        get_server_running=lambda: server_running,
+        get_port=lambda: int(cm.get("server.port", 8080)),
+        get_current_model=lambda: "qwen3-test",
+        get_whisper_models=lambda: whisper_models if whisper_models is not None else [
+            {"name": "ggml-base", "path": "/tmp/ggml-base.bin"}
+        ],
+        asr_running_cb=lambda: asr_running,
     )
 
-    with patch(
-        "pipeline_runner.run_preflight",
-        return_value=PreflightPlan(
-            reachable=False,
-            workers=3,
-            note=message,
-            info=ServerInfo(reachable=False, error="ReadError"),
-        ),
-    ):
-        runner.run(
-            files=["/test/a.srt"],
-            target_lang="zh-cn",
-            language="en",
-            replace_original=False,
-            whisper_cli_path=Path("whisper-cli.exe"),
-            whisper_model_name="tiny",
-            whisper_model_dir="/models",
-        )
 
-    card._on_log.assert_called_once_with("INFO", f"Error: {message}")
+def test_pipeline_page_outcomes_and_retry_failed_button(qt_app, tmp_path):
+    cm = _make_config(tmp_path)
+    page = _make_page(cm, server_running=True, asr_running=True)
+    f1 = tmp_path / "ep01.srt"
+    f2 = tmp_path / "ep02.srt"
+    f1.write_text("1\n00:00:00,000 --> 00:00:01,000\na\n", encoding="utf-8")
+    f2.write_text("1\n00:00:00,000 --> 00:00:01,000\nb\n", encoding="utf-8")
+    page.add_files([str(f1), str(f2)])
 
+    try:
+        runner = MagicMock()
+        runner.startup_error = None
+        runner.failed_files = 1
+        page._pipeline_runner = runner
+        page.queue.set_item_status(str(f1), "running", "翻譯中")
+        page.queue.set_item_status(str(f2), "done", "完成")
 
-def test_completed_file_moves_out_of_pending():
-    card = _make_card()
-    card._file_listbox_widget = Mock()
-    card._file_listbox_widget.remove.return_value = True
+        page._on_done_ui(False)
+        assert page.footer.progress_bar.property("status") == "error"
+        assert "1 個檔案失敗" in page.footer.status_line.text
+        assert page.footer.primary_btn.isEnabled()
+        assert not page.footer.stop_btn.isEnabled()
+        assert not page._retry_failed_btn.isHidden()
+        assert page.queue.failed_files() == [str(f1)]
 
-    card._move_pipeline_file_to_completed("D:/media/a.mp4")
+        runner.startup_error = "無法連線至 LLM"
+        page._on_done_ui(False)
+        assert page.footer.progress_bar.property("status") == "error"
+        assert "無法啟動：無法連線至 LLM" in page.footer.status_line.text
 
-    card._file_listbox_widget.remove.assert_called_once_with("D:/media/a.mp4")
-    assert card._completed_files == ["D:/media/a.mp4"]
-    card._completed_listbox.insert.assert_called_once_with("end", "a.mp4")
+        runner.startup_error = None
+        runner.failed_files = 0
+        page._on_done_ui(True)
+        assert page.footer.progress_bar.property("status") == "warn"
+        assert page.footer.status_line.text == "已停止"
 
-
-def test_clear_pipeline_files_clears_pending_and_completed():
-    card = _make_card()
-    card._file_listbox_widget = Mock()
-    card._completed_files = ["D:/media/a.mp4"]
-
-    card._clear_pipeline_files()
-
-    card._file_listbox_widget.clear.assert_called_once_with()
-    assert card._completed_files == []
-    card._completed_listbox.delete.assert_called_once_with(0, "end")
-
-
-def test_resolve_whisper_model_path_uses_the_shared_registry_lookup():
-    card = object.__new__(PipelineCard)
-    card._get_whisper_models = lambda: [{"name": "tiny", "path": "D:/models/tiny.bin"}]
-
-    assert card._resolve_whisper_model_path("D:/models", "tiny") == "D:/models/tiny.bin"
-    assert card._resolve_whisper_model_path("D:/models", "other.bin") == str(
-        Path("D:/models") / "other.bin")
+        page.queue.set_item_status(str(f1), "done", "完成")
+        page._on_done_ui(False)
+        assert page.footer.progress_bar.property("status") == "ok"
+        assert page.footer.status_line.text == "全部完成"
+        assert page._retry_failed_btn.isHidden()
+    finally:
+        run_bus.clear(CHANNEL_PIPELINE)
+        page.close()
+        page.deleteLater()
+        qt_app.processEvents()
 
 
-class TestStartGate:
-    """The llama-server requirement belongs to local mode only."""
+def test_pipeline_step_updates_progress_and_logs_once_per_step(qt_app, tmp_path):
+    cm = _make_config(tmp_path)
+    page = _make_page(cm, server_running=True)
+    f1 = tmp_path / "a.srt"
+    f2 = tmp_path / "b.srt"
+    f1.write_text("1\n", encoding="utf-8")
+    f2.write_text("2\n", encoding="utf-8")
+    page.add_files([str(f1), str(f2)])
 
-    def _card_for_start(self, *, mode):
-        card = object.__new__(PipelineCard)
-        card._config = Mock()
-        card._config.get.side_effect = lambda key, default=None: (
-            mode if key == 'llm.mode' else default)
-        card._pipeline_runner = None
-        card._get_server_running = lambda: False
-        card._pipe_files = []  # empty: the run stops at the next check
-        return card
+    captured = []
+    unsub = log_bus.subscribe(lambda lvl, msg: captured.append((lvl, msg)), channels=(CHANNEL_PIPELINE,))
+    try:
+        page._on_step_ui("[1/2] 翻譯 a.srt")
+        assert page.queue._statuses[str(f1)][0] == "running"
+        assert page.footer.progress_bar.value() == 0
 
-    def test_local_mode_requires_the_server_process(self):
-        card = self._card_for_start(mode='local')
-        with patch('pipeline_card.messagebox.showwarning') as warn:
-            PipelineCard._start_pipeline(card)
-        assert warn.call_args[0][1] == "Start the llama server first!"
+        page._on_step_ui("翻譯 a.srt: 5/10")
+        assert page.footer.progress_bar.value() == 25
 
-    def test_remote_mode_passes_the_server_gate_without_llama_server(self):
-        card = self._card_for_start(mode='remote')
-        with patch('pipeline_card.messagebox.showwarning') as warn:
-            PipelineCard._start_pipeline(card)
-        # The gate passed; the run stopped only at the empty file list.
-        assert warn.call_args[0][1] == "請先選擇要處理的檔案。"
+        page._on_file_done_ui(str(f1))
+        assert page.queue._statuses[str(f1)][0] == "done"
+
+        page._on_step_ui("Error: broken response")
+        assert page.footer.status_line._state == "error"
+        assert captured == [
+            ("INFO", "[1/2] 翻譯 a.srt"),
+            ("INFO", "翻譯 a.srt: 5/10"),
+            ("ERROR", "Error: broken response"),
+        ]
+    finally:
+        unsub()
+        run_bus.clear(CHANNEL_PIPELINE)
+        page.close()
+        page.deleteLater()
+        qt_app.processEvents()
+
+
+def test_pipeline_start_gates_and_whisper_model_resolution(qt_app, tmp_path, monkeypatch):
+    cm = _make_config(tmp_path)
+    w_file = tmp_path / "ggml-kotoba.bin"
+    w_file.write_bytes(b"bin")
+    sub = tmp_path / "ep01.srt"
+    sub.write_text("1\n00:00:00,000 --> 00:00:01,000\nhi\n", encoding="utf-8")
+
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda _p, title, text: warnings.append((title, text)))
+
+    page_stopped = _make_page(cm, server_running=False, whisper_models=[{"name": "ggml-kotoba", "path": str(w_file)}])
+    try:
+        assert page_stopped._resolve_whisper_model_path(str(tmp_path), "ggml-kotoba") == str(w_file)
+
+        # Toggle whisper model row visibility by ASR backend
+        set_asr_backend(cm, BACKEND_QWEN3_ASR_API)
+        page_stopped.refresh_state()
+        assert page_stopped._wmodel_row.isHidden()
+
+        set_asr_backend(cm, BACKEND_WHISPER_CLI)
+        page_stopped.refresh_state()
+        assert not page_stopped._wmodel_row.isHidden()
+
+        # Local mode requires running LLM
+        set_mode(cm, MODE_LOCAL)
+        page_stopped.add_files([str(sub)])
+        page_stopped._start_pipeline()
+        assert len(warnings) == 1
+        assert warnings[0][0] == "本地 LLM 未啟動"
+        assert not page_stopped.running
+    finally:
+        page_stopped.close()
+        page_stopped.deleteLater()
+        qt_app.processEvents()
+
+    # Remote mode does not require local LLM running
+    set_mode(cm, MODE_REMOTE)
+    page_remote = _make_page(cm, server_running=False)
+    try:
+        page_remote.add_files([str(sub)])
+        fake_runner = MagicMock()
+        fake_runner.running = False
+        with patch("ui_qt.pipeline_page.PipelineRunner", return_value=fake_runner), \
+             patch("ui_qt.pipeline_page.threading.Thread") as thread_cls:
+            page_remote._start_pipeline()
+            thread_cls.assert_called_once()
+            thread_cls.return_value.start.assert_called_once()
+    finally:
+        run_bus.clear(CHANNEL_PIPELINE)
+        page_remote.close()
+        page_remote.deleteLater()
+        qt_app.processEvents()

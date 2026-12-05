@@ -12,10 +12,10 @@
 #   tenacity      — REMOVED: transport retries have a single owner
 #                   (translation/transport.py); no module imports tenacity.
 #   psutil        — server process lifecycle management only.
-#   tkinterdnd2   — drag-and-drop file lists in the Tk UI.
+#   PySide6-Essentials — cross-platform Qt 6 desktop UI (Windows/macOS/Linux).
 
 psutil>=5.9.0
-tkinterdnd2
+PySide6-Essentials>=6.7,<7
 
 # URL audio-only downloads; default extras include YouTube's EJS support.
 # Keep updatable because source sites regularly change their extractors.

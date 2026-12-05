@@ -2,14 +2,12 @@
 from __future__ import annotations
 
 import json
-import tkinter as tk
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
-from tkinterdnd2 import TkinterDnD
+from PySide6.QtWidgets import QApplication, QMessageBox
 
-import whisper_tab
 from asr_target import (
     ASR_SESSION_KEYS,
     ASR_SESSION_KEY_ID,
@@ -18,11 +16,15 @@ from asr_target import (
 )
 from config_manager import ConfigManager
 from llm_target import set_active_profile, set_mode, upsert_profile
-from pipeline_card import PipelineCard
 from pipeline_runner import PipelineRunner
+from tool_manager import ToolManager
 from translation.preflight import PreflightPlan
 from translation.server_probe import ServerInfo
-from ui_theme import apply_theme
+from ui_helpers import CHANNEL_PIPELINE, CHANNEL_WHISPER, run_bus
+from ui_qt.pipeline_page import PipelinePage
+from ui_qt.settings_page import SettingsPage
+from ui_qt.theme import ThemeManager
+from ui_qt.whisper_page import WhisperPage
 from utils.srt_parser import Cue, output_path_for
 from whisper_transcription import Completed
 
@@ -35,47 +37,45 @@ def clean_asr_session_keys():
 
 
 @pytest.fixture(scope="module")
-def tk_root():
-    try:
-        root = TkinterDnD.Tk()
-    except tk.TclError as error:
-        pytest.skip(f"Tk display/runtime unavailable: {error}")
-    root.withdraw()
-    apply_theme(root)
-    yield root
-    root.destroy()
+def qt_app():
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    return app
 
 
-def test_whisper_tab_switches_to_qwen3_asr_api_and_snapshots_requests(
-    tk_root, tmp_path, monkeypatch
+def test_whisper_and_settings_switch_to_qwen3_asr_api_and_snapshot_requests(
+    qt_app, tmp_path, monkeypatch
 ):
     config_file = tmp_path / "config.json"
+    config_file.write_text("{}", encoding="utf-8")
     cm = ConfigManager(str(config_file))
     cm.load()
     cm.set("whisper.download_dir", str(tmp_path / "dl"))
 
-    tab = whisper_tab.WhisperTab(
-        tk_root, cm, lambda: [], lambda: [], Mock(), transcriber=Mock()
+    tools = ToolManager(cm, tmp_path)
+    tm = ThemeManager(qt_app, "dark")
+    settings = SettingsPage(cm, tools, tm, tmp_path, tmp_path)
+    tab = WhisperPage(
+        cm, lambda: [], lambda: [], transcriber=Mock(), asr_running_cb=lambda: True
     )
-    monkeypatch.setattr(whisper_tab.messagebox, "showwarning", Mock())
+    monkeypatch.setattr(QMessageBox, "warning", Mock())
     try:
-        tk_root.update_idletasks()
-        assert tab._backend_var.get() == BACKEND_WHISPER_CLI
-        assert tab._cli_frame.winfo_manager() != ""
-        assert tab._api_frame.winfo_manager() == ""
+        assert cm.get("whisper.backend") == BACKEND_WHISPER_CLI
+        assert not tab._cli_opts_box.isHidden()
+        assert tab._api_opts_info.isHidden()
 
         # Switch to Qwen3-ASR API without any whisper-cli or .bin model present.
-        tab._backend_radios[BACKEND_QWEN3_ASR_API].invoke()
-        tk_root.update_idletasks()
-        assert tab._backend_var.get() == BACKEND_QWEN3_ASR_API
-        assert tab._cli_frame.winfo_manager() == ""
-        assert tab._api_frame.winfo_manager() != ""
-        assert tab.winfo_reqwidth() <= 1100
+        settings._asr_backend_seg.set_value(BACKEND_QWEN3_ASR_API, emit=True)
+        tab.refresh_state()
+        assert cm.get("whisper.backend") == BACKEND_QWEN3_ASR_API
+        assert tab._cli_opts_box.isHidden()
+        assert not tab._api_opts_info.isHidden()
 
-        tab._asr_base_url_var.set("http://127.0.0.1:8081/v1/audio/transcriptions")
-        tab._asr_model_var.set("Qwen/Qwen3-ASR-1.7B")
-        tab._asr_session_key_var.set("sk-session-secret")
-        tab._save_settings()
+        settings._asr_base_url_edit.setText("http://127.0.0.1:8081/v1/audio/transcriptions")
+        settings._asr_model_combo.setCurrentText("Qwen/Qwen3-ASR-1.7B")
+        settings._asr_sk_edit.setText("sk-session-secret")
+        settings._save_asr_settings()
 
         raw = json.loads(config_file.read_text(encoding="utf-8"))
         assert raw["whisper"]["backend"] == BACKEND_QWEN3_ASR_API
@@ -84,38 +84,45 @@ def test_whisper_tab_switches_to_qwen3_asr_api_and_snapshots_requests(
         assert ASR_SESSION_KEYS.get(ASR_SESSION_KEY_ID) == "sk-session-secret"
 
         # Local transcription succeeds with zero whisper-cli / .bin checks.
-        thread = Mock()
-        monkeypatch.setattr(whisper_tab.threading, "Thread", thread)
         clip = tmp_path / "clip.mp4"
         clip.write_bytes(b"mp4")
-        tab._file_listbox_widget.add(str(clip))
-        tab._start_transcription()
+        tab.queue.add(str(clip))
+        with patch("ui_qt.whisper_page.threading.Thread") as thread_cls:
+            tab._start_local_transcription()
 
-        thread.return_value.start.assert_called_once()
-        files, template = thread.call_args.kwargs["args"]
+        thread_cls.return_value.start.assert_called_once()
+        files, build_local_req = thread_cls.call_args.kwargs["args"]
         assert files == [str(clip)]
-        assert template.backend == BACKEND_QWEN3_ASR_API
-        assert template.asr_api.model == "Qwen/Qwen3-ASR-1.7B"
-        assert template.asr_api.api_key == "sk-session-secret"
+        local_req = build_local_req(str(clip))
+        assert local_req.backend == BACKEND_QWEN3_ASR_API
+        assert local_req.asr_api.model == "Qwen/Qwen3-ASR-1.7B"
+        assert local_req.asr_api.api_key == "sk-session-secret"
 
         # URL transcription also snapshots Qwen3-ASR API settings.
-        thread.reset_mock()
         tab._busy = False
-        tab._url_text.insert("1.0", "https://example.com/audio")
-        tab._start_url_transcription()
+        tab._input_mode_seg.set_value("url", emit=True)
+        tab._url_edit.setPlainText("https://example.com/audio")
+        with patch("ui_qt.whisper_page.threading.Thread") as thread_cls:
+            tab._start_url_transcription()
 
-        thread.return_value.start.assert_called_once()
-        urls, _out_dir, build_req = thread.call_args.kwargs["args"]
+        thread_cls.return_value.start.assert_called_once()
+        urls, _out_dir, build_url_req = thread_cls.call_args.kwargs["args"]
         assert urls == ["https://example.com/audio"]
-        snap = build_req("downloaded.m4a")
-        # Mutate UI after start -> frozen snapshot stays intact.
-        tab._asr_model_var.set("mutated-model")
-        snap_after = build_req("downloaded2.m4a")
+        snap = build_url_req("downloaded.m4a")
+        # Mutate UI/config after start -> frozen snapshot stays intact.
+        settings._asr_model_combo.setCurrentText("mutated-model")
+        settings._save_asr_settings()
+        snap_after = build_url_req("downloaded2.m4a")
         assert snap.backend == BACKEND_QWEN3_ASR_API
         assert snap_after.asr_api.model == "Qwen/Qwen3-ASR-1.7B"
         assert snap_after.asr_api.api_key == "sk-session-secret"
     finally:
-        tab.destroy()
+        run_bus.clear(CHANNEL_WHISPER)
+        tab.close()
+        tab.deleteLater()
+        settings.close()
+        settings.deleteLater()
+        qt_app.processEvents()
 
 
 def test_pipeline_qwen3_asr_with_remote_llm_needs_no_llama_server_or_whisper_cli(
@@ -227,7 +234,7 @@ def test_pipeline_qwen3_asr_on_8081_with_local_translation_on_8080_succeeds(tmp_
     translator_cls.return_value.translate_srt.assert_called_once()
 
 
-def test_pipeline_and_card_reject_same_port_conflict_for_local_llm_and_asr(tmp_path):
+def test_pipeline_and_page_reject_same_port_conflict_for_local_llm_and_asr(qt_app, tmp_path):
     cm = ConfigManager(str(tmp_path / "config.json"))
     cm.load()
     cm.set("whisper.backend", BACKEND_QWEN3_ASR_API)
@@ -235,16 +242,27 @@ def test_pipeline_and_card_reject_same_port_conflict_for_local_llm_and_asr(tmp_p
     cm.set("whisper.qwen3_asr.model", "qwen3-asr")
     cm.set("llm.mode", "local")
 
-    # PipelineCard gate catches same-port conflict before starting worker.
-    card = object.__new__(PipelineCard)
-    card._config = cm
-    card._pipeline_runner = None
-    card._get_server_running = lambda: True
-    card._get_port = lambda: 8080
-    card._pipe_files = ["clip.mp4"]
-    with patch("pipeline_card.messagebox.showwarning") as warn:
-        PipelineCard._start_pipeline(card)
-    assert warn.call_args[0][0] == "連接埠衝突"
+    # PipelinePage gate catches same-port conflict before starting worker.
+    page = PipelinePage(
+        config_manager=cm,
+        get_server_running=lambda: True,
+        get_port=lambda: 8080,
+        get_current_model=lambda: "local-translator",
+        get_whisper_models=lambda: [],
+        asr_running_cb=lambda: True,
+    )
+    try:
+        clip = tmp_path / "clip.mp4"
+        clip.write_bytes(b"mp4")
+        page.add_files([str(clip)])
+        with patch.object(QMessageBox, "warning") as warn:
+            page._start_pipeline()
+        assert warn.call_args[0][1] == "連接埠衝突"
+    finally:
+        run_bus.clear(CHANNEL_PIPELINE)
+        page.close()
+        page.deleteLater()
+        qt_app.processEvents()
 
     # PipelineRunner also guards against same-port conflict.
     transcriber = Mock()
@@ -266,30 +284,32 @@ def test_pipeline_and_card_reject_same_port_conflict_for_local_llm_and_asr(tmp_p
     transcriber.transcribe.assert_not_called()
 
 
-def test_pipeline_card_displays_active_asr_backend_and_disables_bin_combo(
-    tk_root, tmp_path
+def test_pipeline_page_displays_active_asr_backend_and_hides_bin_row(
+    qt_app, tmp_path
 ):
     cm = ConfigManager(str(tmp_path / "config.json"))
     cm.load()
-    card = PipelineCard(
-        tk_root,
+    page = PipelinePage(
         config_manager=cm,
         get_server_running=lambda: False,
         get_port=lambda: 8080,
         get_current_model=lambda: "",
         get_whisper_models=lambda: [{"name": "tiny", "path": "tiny.bin"}],
-        on_log=Mock(),
+        asr_running_cb=lambda: True,
     )
     try:
-        card.populate_models()
-        assert "whisper.cpp" in card._asr_label.cget("text")
-        assert str(card._pipe_wmodel_combo.cget("state")) == "readonly"
+        page.refresh_state()
+        assert "whisper.cpp" in page._asr_status.text
+        assert not page._wmodel_row.isHidden()
 
         cm.set("whisper.backend", BACKEND_QWEN3_ASR_API)
         cm.set("whisper.qwen3_asr.model", "Qwen/Qwen3-ASR-0.6B")
-        card.populate_models()
-        assert "Qwen3-ASR API" in card._asr_label.cget("text")
-        assert "Qwen/Qwen3-ASR-0.6B" in card._asr_label.cget("text")
-        assert str(card._pipe_wmodel_combo.cget("state")) == "disabled"
+        cm.set("asr_server.mode", "local_server")
+        page.refresh_state()
+        assert "本地 ASR 已啟動" in page._asr_status.text
+        assert "Qwen/Qwen3-ASR-0.6B" in page._asr_status.text
+        assert page._wmodel_row.isHidden()
     finally:
-        card.destroy()
+        page.close()
+        page.deleteLater()
+        qt_app.processEvents()

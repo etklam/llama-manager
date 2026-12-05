@@ -65,10 +65,25 @@ DEFAULT_CONFIG = {
         # opt-out here instead.
         'reduce_motion': False,
         'auto_scroll': True,
+        'notify_on_complete': True,
+        'font_scale': 1.0,
         'last_model': '',
         'last_source_lang': 'auto',
         'last_target_lang': 'zh-tw',
         'context_mode': 'none'
+    },
+    'asr_server': {
+        'port': 8081,
+        'host': '127.0.0.1',
+        'model_path': '',
+        'mmproj_path': '',
+        'device': 'Vulkan0',
+        'gpu_layers': 99,
+        'context_size': 4096,
+        'batch_size': 512,
+        'flash_attn': True,
+        'model_alias': 'qwen3-asr',
+        'mode': 'local_server',
     },
     'translation': {
         'enabled': False,
@@ -378,6 +393,41 @@ class ConfigManager:
                     errors.append(
                         "'ui.reduce_motion' must be a boolean, got "
                         f"{type(ui_config['reduce_motion']).__name__}")
+            if 'notify_on_complete' in ui_config:
+                if not isinstance(ui_config['notify_on_complete'], bool):
+                    errors.append(
+                        "'ui.notify_on_complete' must be a boolean, got "
+                        f"{type(ui_config['notify_on_complete']).__name__}")
+            if 'font_scale' in ui_config:
+                scale = ui_config['font_scale']
+                if isinstance(scale, bool) or not isinstance(scale, (int, float)):
+                    errors.append(
+                        "'ui.font_scale' must be a number, got "
+                        f"{type(scale).__name__}")
+                elif not (0.8 <= float(scale) <= 1.5):
+                    errors.append(f"'ui.font_scale' must be between 0.8 and 1.5, got {scale}")
+
+        if 'asr_server' in self._config:
+            asr_srv = self._config['asr_server']
+            if not isinstance(asr_srv, dict):
+                errors.append("'asr_server' must be an object")
+            else:
+                if 'port' in asr_srv:
+                    port = asr_srv['port']
+                    if isinstance(port, bool) or not isinstance(port, int):
+                        errors.append(
+                            f"'asr_server.port' must be an integer, got {type(port).__name__}")
+                    elif port < 1 or port > 65535:
+                        errors.append(f"'asr_server.port' must be between 1 and 65535, got {port}")
+                if 'host' in asr_srv and not isinstance(asr_srv['host'], str):
+                    errors.append(
+                        f"'asr_server.host' must be a string, got {type(asr_srv['host']).__name__}")
+                if 'mode' in asr_srv and asr_srv['mode'] not in (
+                    'local_server', 'external_api', 'whisper_cli'
+                ):
+                    errors.append(
+                        "'asr_server.mode' must be 'local_server', 'external_api' or 'whisper_cli'"
+                    )
 
         # Validate translation section if it exists
         if 'translation' in self._config:

@@ -167,6 +167,7 @@ class Palette:
     overlay: str
 
     border: str
+    border_subtle: str
     border_strong: str
     focus: str
 
@@ -205,11 +206,12 @@ def _dark_palette() -> Palette:
     return Palette(
         name="dark",
         dark=True,
-        canvas=oklch_hex(0.185, 0.012, hue),
-        surface=oklch_hex(0.235, 0.013, hue),
-        raised=oklch_hex(0.285, 0.014, hue),
-        overlay=oklch_hex(0.325, 0.015, hue),
+        canvas=oklch_hex(0.165, 0.012, hue),
+        surface=oklch_hex(0.215, 0.013, hue),
+        raised=oklch_hex(0.265, 0.014, hue),
+        overlay=oklch_hex(0.305, 0.015, hue),
         border=oklch_hex(0.560, 0.015, hue),
+        border_subtle=oklch_hex(0.310, 0.014, hue),
         border_strong=oklch_hex(0.600, 0.018, hue),
         focus=oklch_hex(0.700, 0.140, accent),
         ink=oklch_hex(0.950, 0.004, hue),
@@ -249,6 +251,7 @@ def _light_palette() -> Palette:
         raised=oklch_hex(0.975, 0.006, hue),
         overlay=oklch_hex(0.945, 0.008, hue),
         border=oklch_hex(0.640, 0.010, hue),
+        border_subtle=oklch_hex(0.895, 0.008, hue),
         border_strong=oklch_hex(0.590, 0.014, hue),
         focus=oklch_hex(0.520, 0.170, accent),
         ink=oklch_hex(0.245, 0.016, hue),
@@ -363,11 +366,19 @@ SPACE: Dict[str, int] = {
 
 # Widths that need to agree across surfaces.
 METRICS: Dict[str, int] = {
-    "nav_width": 164,       # fits the longest nav label at `label` size
+    "nav_width": 188,       # fits grouped sidebar items + shortcut + badge
     "header_height": 56,
-    "drawer_height": 190,
+    "drawer_height": 200,
     "field_label": 108,     # right-aligned label column in forms
     "control_min": 220,
+}
+
+RADIUS: Dict[str, int] = {
+    "none": 0,
+    "sm": 6,
+    "md": 8,
+    "lg": 12,
+    "pill": 999,
 }
 
 # ---------------------------------------------------------------------------

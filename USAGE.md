@@ -68,21 +68,22 @@ python3 llama_manager.py
 
 ## 2. 介面總覽
 
-左側導覽列是五個工作區：
+左側導覽列分為三個群組、六個工作區：
 
 | 畫面 | 用途 |
 | --- | --- |
-| 工作台 | 選擇翻譯後端；執行「轉錄 → 翻譯」管線；顯示待處理與已完成 |
-| 伺服器設定 | 選擇 GGUF、設定 GPU／context／並行槽、啟停 llama-server |
-| 字幕翻譯 | 翻譯 `.srt`／`.txt`，可批次、單步／兩步、全文理解 |
-| 語音轉錄 | 本機影音 → SRT；網址 → 音訊、TXT、SRT |
-| 漫畫 OCR／翻譯 Beta | 圖片 → OCR → 本地文字模型翻譯；校正與 checkpoint |
+| 工作站主頁 (`Ctrl+1`) | 同時啟停／切換本地 LLM (`:8080`) 與本地 ASR (`:8081`) 伺服器、套用 preset、查看 RAM/CPU、拖放快速進入流程 |
+| 管線（轉錄→翻譯）(`Ctrl+2`) | 一鍵執行「轉錄 → 翻譯」管線；支援多欄位狀態、失敗重試與開輸出資料夾 |
+| 語音轉錄 (`Ctrl+3`) | 本機影音 → SRT；貼上影片網址 → 音訊、TXT 與 SRT |
+| 字幕翻譯 (`Ctrl+4`) | 翻譯 `.srt`／`.txt`，支援標準翻譯／全文理解與進階參數折疊區 |
+| 漫畫翻譯 Beta (`Ctrl+5`) | 圖片 → OCR → 可縮放預覽與人工校正 → 本地翻譯（模型與 Vulkan 設定可收合） |
+| 引擎與設定 (`Ctrl+6`) | 外部工具檢查、LLM/DFlash/遠端 API 設定檔、ASR 引擎與靜音切段參數、介面縮放與通知 |
 
 ### 固定狀態列
 
 視窗頂部**永遠顯示**：
 
-- 目前 llama-server 狀態、port 與模型名稱。
+- **雙模型狀態膠囊**：LLM（`:8080` 或遠端 API）與 ASR（`:8081`、外部 API 或 whisper CLI），點擊可直接跳回「工作站主頁」。
 - 目前執行中的工作：檔名、進度、速率、ETA。
 - 主題切換與日誌按鈕。
 
@@ -90,18 +91,18 @@ python3 llama_manager.py
 
 ### 執行日誌
 
-底部「執行日誌」抽屜集中所有子系統的訊息：
+底部「執行日誌」抽屜集中所有子系統的訊息（高度可拖曳調整）：
 
-- 可依頻道篩選：應用、伺服器、翻譯、轉錄、管線、漫畫。
-- 可「另開視窗」放到第二螢幕；「清空」會清除共用的日誌歷史。
+- 可依頻道篩選：應用、LLM伺服器、ASR伺服器、管線、轉錄、翻譯、漫畫。
+- 支援「僅警告／錯誤」快速過濾與關鍵字即時搜尋。
+- 支援一鍵「複製」、匯出 `.log` 檔案，或「另開視窗」放到第二螢幕。
 - 折疊時若有新的 WARNING／ERROR，會在標題列顯示累計數量。
-- 日誌佇列有上限；超量時會顯示「略過 N 筆較舊訊息」。
 
 ### 快捷鍵
 
 | 快捷鍵 | 動作 |
 | --- | --- |
-| `Ctrl+1` … `Ctrl+5` | 切換工作區 |
+| `Ctrl+1` … `Ctrl+6` | 切換六個工作區（macOS 自動對應 `Cmd`） |
 | `Ctrl+L` | 展開／收起執行日誌 |
 | `Ctrl+Shift+T` | 深色／淺色主題 |
 
@@ -456,7 +457,8 @@ downloads/                  # 網址音訊與逐字稿預設輸出
 | `server` | port、host、GPU layers、context、batch、parallel、KV cache、FlashAttention、DFlash |
 | `paths` | base/runtime/model 目錄、`llama-server`、FFmpeg、ffprobe |
 | `whisper` | 轉錄引擎（`backend`: `whisper_cli`／`qwen3_asr_api`）、CLI、模型目錄、語言、threads、長音訊分段、略過既有 SRT、下載目錄，以及 `qwen3_asr` API 設定（含 `api_key_env`，絕不存明文金鑰） |
-| `ui` | 主題、reduce motion、最後模型／語言、context mode、生成參數 |
+| `asr_server` | 本地 ASR `llama-server` 連接埠（預設 `8081`）、模型與 mmproj 路徑、Vulkan 裝置、模型別名與模式 |
+| `ui` | 主題、字體縮放 (`font_scale`)、完成通知 (`notify_on_complete`)、reduce motion、最後模型／語言、context mode |
 | `llm` | `local`／`remote`、active profile、profiles 設定 |
 | `pipeline` | 管線語言、目標語言、覆寫選項 |
 | `models` / `whisper_models` | registry 掃描結果 |

@@ -1,125 +1,154 @@
-"""Exercise actual Tk layouts and log timers without starting external models."""
-import tkinter as tk
+"""PySide6 shell tests for LlamaManager, MainWindow, TopHeaderBar, and LogDrawer."""
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from tkinterdnd2 import TkinterDnD
+from PySide6.QtWidgets import QApplication
 
-from app_shell import LogDrawer
-from llama_manager import LlamaManager
-from ui_helpers import LOG_DRAIN_MAX, log_bus
+import llama_manager
+from asr_target import BACKEND_QWEN3_ASR_API, set_asr_backend
+from ui_helpers import (
+    CHANNEL_APP,
+    CHANNEL_ASR_SERVER,
+    CHANNEL_SERVER,
+    CHANNEL_TRANSLATE,
+    LOG_DRAIN_MAX,
+    log_bus,
+    run_bus,
+)
+from ui_qt.shell import LogDrawer
 
 
 @pytest.fixture(scope="module")
-def desktop():
+def qt_app():
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    return app
+
+
+def _boot_manager(qt_app, tmp_path: Path):
+    (tmp_path / "config.json").write_text("{}", encoding="utf-8")
+    with patch("llama_manager.user_data_dir", return_value=tmp_path):
+        mgr = llama_manager.LlamaManager(qt_app)
+    # Stop polling timers immediately unless the test specifically ticks them
+    mgr.home_page._poll_timer.stop()
+    mgr.manga_page._poll_timer.stop()
+    return mgr
+
+
+def test_desktop_shell_surfaces_theme_and_header_pills(qt_app, tmp_path):
+    mgr = _boot_manager(qt_app, tmp_path)
     try:
-        root = TkinterDnD.Tk()
-    except tk.TclError as exc:
-        pytest.skip(f"Tk display/runtime unavailable: {exc}")
-    root.withdraw()
-    errors = []
-    root.report_callback_exception = lambda *args: errors.append(args)
-    with patch("llama_manager.ConfigManager.load"), \
-         patch("llama_manager.ConfigManager.save"), \
-         patch.object(LlamaManager, "scan_models"):
-        app = LlamaManager(root)
-        root.update_idletasks()
-        try:
-            yield app
-        finally:
-            app._close_debug_win()
-            root.destroy()
-    assert not errors
+        assert mgr.window.minimumWidth() >= 1100
+        assert mgr.window.minimumHeight() >= 720
+        assert mgr.window.nav.keys == ["home", "pipeline", "whisper", "subtitle", "manga", "settings"]
+
+        for key in mgr.window.nav.keys:
+            mgr.window.select(key)
+            assert mgr.window.current == key
+
+        # Theme toggles between dark and light and persists
+        assert mgr.theme.palette.dark is True
+        mgr.window.toggle_theme()
+        assert mgr.theme.palette.dark is False
+        assert mgr.config_manager.get("ui.theme") == "light"
+        mgr.window.toggle_theme()
+        assert mgr.theme.palette.dark is True
+
+        # Header pills reflect both LLM and ASR server states simultaneously
+        assert "CLI" in mgr.window.header.asr_pill.text()
+        set_asr_backend(mgr.config_manager, BACKEND_QWEN3_ASR_API)
+        mgr.config_manager.set("asr_server.mode", "local_server")
+        mgr.server._process = None
+        with patch.object(type(mgr.llm_service), "running", True), \
+             patch.object(type(mgr.llm_service), "port", 8080), \
+             patch.object(type(mgr.asr_service), "running", True), \
+             patch.object(type(mgr.asr_service), "port", 8081):
+            mgr.llm_service.active_model_name = "qwen3-30b"
+            mgr.asr_service.active_model_name = "qwen3-asr"
+            mgr._sync_header_and_nav()
+
+        assert ":8080" in mgr.window.header.llm_pill.text()
+        assert ":8081" in mgr.window.header.asr_pill.text()
+        assert ":8080" in mgr.window.nav._foot_llm.text()
+        assert ":8081" in mgr.window.nav._foot_asr.text()
+    finally:
+        for ch in (CHANNEL_APP, CHANNEL_SERVER, CHANNEL_ASR_SERVER, CHANNEL_TRANSLATE):
+            run_bus.clear(ch)
+        mgr._request_close()
+        mgr.window.close()
+        mgr.window.deleteLater()
+        qt_app.processEvents()
 
 
-def test_tabs_fit_minimum_window_width(desktop):
-    widths = {name: getattr(desktop, name).winfo_reqwidth() for name in
-              ("main_tab", "server_tab", "subtitle_tab", "whisper_tab")}
-    assert max(widths.values()) <= desktop.root.minsize()[0], widths
+def test_log_drawer_batching_filtering_and_detach(qt_app):
+    drawer = LogDrawer((CHANNEL_APP, CHANNEL_SERVER, CHANNEL_ASR_SERVER, CHANNEL_TRANSLATE))
+    drawer._poll_timer.stop()
+    try:
+        total = LOG_DRAIN_MAX + 15
+        for i in range(total):
+            drawer.enqueue_log("INFO", f"msg-{i}", CHANNEL_SERVER)
+
+        drawer.poll()
+        assert len(drawer._history) == LOG_DRAIN_MAX
+        drawer.poll()
+        assert len(drawer._history) == total
+
+        drawer.enqueue_log("ERROR", "asr boom", CHANNEL_ASR_SERVER)
+        drawer.enqueue_log("WARNING", "translate warn", CHANNEL_TRANSLATE)
+        drawer.poll()
+
+        # Summary badge increments while drawer is collapsed, resets on open
+        assert not drawer._summary_badge.isHidden()
+        drawer.show_drawer(True)
+        assert drawer.visible is True
+        assert drawer._summary_badge.isHidden()
+
+        # Filter by channel & error/search
+        drawer._view.set_channel_filter(CHANNEL_ASR_SERVER)
+        assert drawer._view.plain_text().count("asr boom") == 1
+        assert "translate warn" not in drawer._view.plain_text()
+
+        drawer._view.set_channel_filter("__all__")
+        drawer._view.set_errors_only(True)
+        txt = drawer._view.plain_text()
+        assert "asr boom" in txt and "translate warn" in txt and "msg-0" not in txt
+
+        drawer._view._search_edit.setText("asr boom")
+        assert drawer._view.plain_text().count("asr boom") == 1
+        assert "translate warn" not in drawer._view.plain_text()
+
+        # Detach opens dialog cleanly and close_detached cleans up
+        dlg = drawer.detach()
+        assert drawer.detached is dlg
+        assert "asr boom" in drawer._detached_view.plain_text()
+        drawer.close_detached()
+        assert drawer.detached is None
+    finally:
+        drawer.close()
+        drawer.deleteLater()
+        qt_app.processEvents()
 
 
-def test_workbench_exposes_local_and_remote_peer_backends(desktop):
-    cards = desktop.main_tab._backend_cards
-    assert set(cards) == {"local", "remote"}
-    assert desktop.main_tab.winfo_reqwidth() <= 1100
+def test_request_close_stops_workers_and_both_dual_servers(qt_app, tmp_path):
+    mgr = _boot_manager(qt_app, tmp_path)
+    try:
+        with patch.object(mgr.subtitle_page, "stop") as st_sub, \
+             patch.object(mgr.whisper_page, "stop") as st_whi, \
+             patch.object(mgr.pipeline_page, "stop") as st_pip, \
+             patch.object(mgr.llm_service, "force_stop") as fs_llm, \
+             patch.object(mgr.asr_service, "force_stop") as fs_asr:
+            closed = mgr._request_close()
 
-
-def test_both_translation_entries_expose_story_context_mode(desktop):
-    expected = ('標準翻譯', '全文理解翻譯')
-    subtitle_combo = desktop.subtitle_tab._context_mode_combo
-    pipeline_combo = desktop.pipeline_card._pipe_context_mode_combo
-    assert tuple(subtitle_combo.cget('values')) == expected
-    assert tuple(pipeline_combo.cget('values')) == expected
-    assert str(subtitle_combo.cget('state')) == 'readonly'
-    assert str(pipeline_combo.cget('state')) == 'readonly'
-
-
-def test_debug_batches_logs_and_keeps_drawer_polling_on_close(desktop):
-    drawer = desktop.shell.drawer
-    drawer.clear()
-    # The after id belongs to the drawer widget; root.after_cancel() deletes
-    # the Tcl command but leaves drawer._tclCommands stale, which makes
-    # root.destroy() fail later with "can't delete Tcl command".
-    drawer.after_cancel(drawer._poll_job)
-    while not drawer._queue.empty():
-        drawer._queue.get_nowait()
-    desktop._open_debug_win()
-    desktop._debug_win.withdraw()
-    for i in range(1000):
-        log_bus.emit("INFO", f"message {i}", "pipeline")
-    drawer._poll()
-    assert drawer._queue.qsize() == 1000 - LOG_DRAIN_MAX
-    text = drawer._detached_view._text
-    assert "message 199" in text.get("1.0", tk.END)
-    assert text.cget("state") == "disabled"
-    timer = drawer._poll_job
-    desktop._close_debug_win()
-    assert drawer.detached is None
-    assert timer in desktop.root.tk.call("after", "info")
-
-
-def test_destroyed_log_widget_unsubscribes(desktop):
-    before = len(log_bus._subscribers)
-    drawer = LogDrawer(desktop.root, channels=("app",))
-    assert len(log_bus._subscribers) == before + 1
-    drawer.destroy()
-    assert len(log_bus._subscribers) == before
-
-
-def test_tab_change_routes_by_identity_not_index(desktop):
-    """Tab switching refreshes the right tab regardless of its index."""
-    with patch.object(desktop.subtitle_tab, 'refresh_model') as refresh:
-        desktop.notebook.select(desktop.subtitle_tab)
-        desktop.root.update_idletasks()
-        refresh.assert_called()
-
-    # Switching elsewhere must not re-run the subtitle tab's refresh, even
-    # if tab indices were rearranged.
-    with patch.object(desktop.subtitle_tab, 'refresh_model') as refresh:
-        desktop.notebook.select(desktop.main_tab)
-        desktop.root.update_idletasks()
-        refresh.assert_not_called()
-
-
-def test_close_cancels_workers_and_stops_the_managed_server():
-    """Window close must not leave llama-server or worker children behind."""
-    from unittest.mock import Mock
-    from llama_manager import LlamaManager
-
-    app = object.__new__(LlamaManager)
-    app.root = Mock()
-    app.shell = Mock()
-    app.server = Mock()
-    app.manga_tab = Mock(active=False)
-    app.subtitle_tab = Mock(_translating=False)
-    app.whisper_tab = Mock(_busy=False)
-    app.main_tab = Mock()
-    app.main_tab.pipeline_card = Mock(_pipeline_runner=None)
-
-    app._request_close()
-
-    app.subtitle_tab._stop_translation.assert_called_once_with()
-    app.whisper_tab._stop_transcription.assert_called_once_with()
-    app.server.force_stop.assert_called_once_with()
-    app.shell.drawer.close_detached.assert_called_once_with()
-    app.root.destroy.assert_called_once_with()
+        assert closed is True
+        st_sub.assert_called_once()
+        st_whi.assert_called_once()
+        st_pip.assert_called_once()
+        fs_llm.assert_called_once()
+        fs_asr.assert_called_once()
+        assert mgr.manga_page._closing is True
+    finally:
+        mgr.window.close()
+        mgr.window.deleteLater()
+        qt_app.processEvents()

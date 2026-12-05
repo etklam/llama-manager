@@ -1,239 +1,74 @@
-# Design
+# Design — PySide6 Local AI Workstation
 
-The visual system for llama.cpp Manager's desktop shell. Strategy lives in
-[PRODUCT.md](PRODUCT.md); this file is how it looks and where each value lives
-in code.
+The visual and architectural system for llama.cpp Manager's desktop shell,
+built on **PySide6 (`PySide6-Essentials`, Qt 6 Fusion)** and driven by the
+OKLCH design tokens in [`ui_tokens.py`](ui_tokens.py) and live QSS stylesheet
+engine in [`ui_qt/theme.py`](ui_qt/theme.py).
 
-Everything here is generated from `ui_tokens.py` and applied by `ui_theme.py`.
-No widget in the app carries a literal color — if you need one, add a role to
-the palette.
+## Visual Principles
 
-## Visual theme
+- **Local AI Workstation, not a multi-tab form dump.** Daily media workflows
+  (`管線`, `語音轉錄`, `字幕翻譯`, `漫畫翻譯`) stay focused on queues, live
+  readiness, and sticky execution bars; model lifecycle (`LLM :8080` and
+  `ASR :8081`) lives upfront on **工作站主頁**; infrequent parameters and tool
+  paths live in **引擎與設定**.
+- **Color & Depth.** Authored in OKLCH (`ui_tokens.oklch_hex`) with subtle
+  indigo-tinted neutrals (`hue = 265°`) and a muted `border_subtle` hairline so
+  dark mode cards separate cleanly by lightness (`canvas → surface → raised →
+  overlay`) without harsh wireframe boxes.
+- **WCAG 2.1 AA checked in code.** Both `dark` (default) and `light` palettes
+  are verified against 35 contrast pairs via:
+  ```bash
+  python tools/preview_ui.py --audit
+  ```
+- **Color is never the only signal.** Every status pill, queue row, and log
+  level pairs semantic color with a glyph (`○ ● ✓ ! ✕`) and text.
+- **CJK-first typography & tabular numbers.** Resolves real installed Han UI
+  fonts (`Microsoft JhengHei UI` / `PingFang TC` / `Noto Sans CJK TC`) and
+  monospace data fonts (`Cascadia Mono` / `Consolas` / `SF Mono` / `DejaVu Sans
+  Mono`), scaled cleanly by `ui.font_scale` (`0.8–1.5`).
 
-**An instrument panel, not an app.** Three flat surface levels separated by
-real 1px borders, one restrained accent, and semantic color reserved for state.
-The numbers are the content: rates, slot counts, ETAs, ports and VRAM are set
-in a monospace face so a changing digit never reflows its row.
+## Shell & Navigation
 
-Two palettes ship complete and switch at runtime (header button, `Ctrl+Shift+T`,
-persisted to `ui.theme`). **Dark is the default**, because of how the tool is
-actually used: multi-hour unattended runs checked by glance, in a room where
-the monitor is the brightest thing. Light is for daylight work, not a fallback.
-
-Three deliberate constraints come from ttk itself, and the design leans into
-them rather than fighting them:
-
-| ttk cannot | So depth/feedback comes from |
-|---|---|
-| Rounded corners | Square edges throughout. No radius token exists. |
-| Shadows | Three surface lightness levels + 1px borders |
-| Transitions | One periodic-callback spinner, and nothing else |
-
-## Color
-
-Authored in **OKLCH** (`ui_tokens.oklch_hex`), emitted as sRGB hex because Tk
-accepts nothing else. Out-of-gamut colors have their chroma reduced to the
-gamut boundary rather than a channel clipped, so hue and lightness — the
-structural attributes — survive.
-
-**Strategy: Restrained.** Tinted neutrals plus one accent. Accent appears only
-on the primary action, the current nav item, selection, focus, and the progress
-fill. Never as decoration.
-
-**The accent hue is 265° (indigo) specifically to stay out of the status band.**
-This app's most important signal is state — ok (150°), warn (70–80°), danger
-(25°). An accent inside that band would make "this tab is selected" and "this
-file failed" read as the same class of event. Neutrals carry a trace of the
-same 265° (chroma 0.004–0.018) so the greys read as one family without looking
-tinted.
-
-### Dark (default)
-
-| Role | Hex | Used for |
-|---|---|---|
-| `canvas` | `#101318` | App background, nav rail, header, log drawer |
-| `surface` | `#1b1e24` | Section panels — the content plane |
-| `raised` | `#272a31` | Inputs, secondary buttons |
-| `overlay` | `#30343c` | Hover fills |
-| `border` | `#70757e` | Hairlines, panel edges |
-| `border_strong` | `#7b808b` | Button edges, emphasis |
-| `focus` | `#739bf5` | Keyboard focus ring |
-| `ink` | `#edeef1` | Body text (not `#fff`: it blooms on dark over long sessions) |
-| `ink_muted` | `#b2b6bd` | Field labels, secondary text |
-| `ink_faint` | `#8b8f97` | Hints, timestamps |
-| `accent` | `#648eed` | Primary action, selection, progress |
-| `ok` | `#61cb7c` | Success, server running |
-| `warn` | `#f3b539` | Stopped, clamped, unverified |
-| `danger` | `#fc6661` | Failure |
-| `info` | `#6ec3eb` | Neutral notice |
-
-### Light
-
-| Role | Hex | | Role | Hex |
-|---|---|---|---|---|
-| `canvas` | `#f3f5f9` | | `accent` | `#2b53be` |
-| `surface` | `#ffffff` | | `ok` | `#00672c` |
-| `raised` | `#f5f7fb` | | `warn` | `#825100` |
-| `border` | `#898c92` | | `danger` | `#b00a1d` |
-| `ink` | `#1d2028` | | `info` | `#006485` |
-| `ink_muted` | `#525760` | | `focus` | `#3760c9` |
-
-Not a mechanical inversion: chroma rises as lightness falls, so the semantic
-colors stay equally identifiable against white.
-
-### Contrast is checked, not asserted
-
-`ui_tokens.audit_palette()` runs 35 text, selection and control-boundary pairs
-against WCAG 2.1 for both palettes. **Both pass with zero failures** (all audited
-text ≥4.5:1, control boundaries ≥3:1). Small hints, navigation shortcuts and log
-timestamps use the same text threshold; button borders are checked against
-their normal and hover fills. Verify after any palette edit:
-
-```bash
-python tools/preview_ui.py --audit    # exits non-zero on any failure
+```text
+┌─────────────────────────────────────────────────────────────────────────┐
+│ llama.cpp Manager  [● LLM :8080 model] [● ASR :8081 qwen3]  62%  ◐  日誌 │
+├──────────────────┬──────────────────────────────────────────────────────┤
+│ 工作站           │                                                      │
+│ ● 主頁（模型）⌃1 │                                                      │
+│ 常用工作流       │                Active Workstation Page               │
+│   管線        ⌃2 │                                                      │
+│   語音轉錄    ⌃3 │                                                      │
+│   字幕翻譯    ⌃4 │                                                      │
+│ 實驗與設定       │                                                      │
+│   漫畫翻譯 ß  ⌃5 │                                                      │
+│   引擎與設定  ⌃6 │                                                      │
+│ ──────────────── │                                                      │
+│ LLM ● :8080      │                                                      │
+│ ASR ● :8081      │                                                      │
+├──────────────────┴──────────────────────────────────────────────────────┤
+│ ▸ 執行日誌 Ctrl+L   [! 2 警告／錯誤]           複製  匯出…  另開視窗  清空 │
+└─────────────────────────────────────────────────────────────────────────┘
 ```
 
-Lowest passing margins, worth knowing before nudging a lightness value:
-`accent on accent_soft` in dark mode and `border on canvas` in light mode.
+- **Global Run Status & Engine Pills:** `TopHeaderBar` subscribes to `run_bus`
+  and reflects both managed servers (`LLM :8080` and `ASR :8081`) at all times.
+- **Unified Log Drawer (`LogDrawer`):** Resizable `QSplitter` panel with
+  channel filters (`全部`, `應用`, `LLM伺服器`, `ASR伺服器`, `管線`, `轉錄`,
+  `翻譯`, `漫畫`), warning/error-only toggle, live search, copy, `.log` export,
+  and detachable second-monitor window.
+- **Shortcuts:** `Ctrl+1`–`Ctrl+6` pages · `Ctrl+L` log drawer · `Ctrl+Shift+T`
+  theme switch (Qt maps `Ctrl` to `Cmd` on macOS automatically).
 
-### Color is never the only signal
+## Modules
 
-Every state carries a glyph and a word alongside its color (`ui_tokens.GLYPH`):
-`○` idle, `●` busy, `✓` ok, `!` warn, `✕` error. Red/green confusion must never
-cost information.
-
-## Typography
-
-Fixed point sizes, not fluid — one person views this at one DPI, and a heading
-that shrinks inside a panel looks worse, not better. Ratio ≈1.15, tight on
-purpose: this UI has many type roles and a wide ratio becomes noise.
-
-| Token | Size | Weight | Used for |
-|---|---|---|---|
-| `display` | 17 | bold | Surface title, once per surface |
-| `title` | 14 | bold | Dialog titles |
-| `heading` | 11 | bold | Section headings |
-| `body` | 10 | regular | Default for everything |
-| `label` | 9 | regular | Field labels, nav, secondary |
-| `micro` | 8 | regular | Hints, timestamps |
-
-**Families are resolved against the system's real font list**, not hardcoded.
-The previous theme pinned `Microsoft JhengHei UI`, which silently substituted
-on any machine that wasn't the author's. Every UI candidate carries Han glyphs,
-because the interface is Traditional Chinese and a Latin-only family makes Tk
-substitute per glyph — which is how one label ends up in two fonts.
-
-- **UI:** Microsoft JhengHei UI → Microsoft YaHei UI → PingFang TC → Noto Sans
-  CJK TC → Source Han Sans TC → Segoe UI
-- **Data:** Cascadia Mono → Consolas → SF Mono → Menlo → DejaVu Sans Mono
-
-Mono is for data only — rates, counts, ports, paths, log lines — never prose.
-
-## Space
-
-4px-based, named steps only (`ui_tokens.SPACE`). The old layout used literal
-`5`s and `12`s interchangeably, which is why nothing lined up between tabs.
-
-`hair 2 · tight 4 · snug 6 · base 8 · cozy 10 · roomy 12 · loose 16 · section 20 · page 24`
-
-Fixed metrics that must agree across surfaces (`ui_tokens.METRICS`): nav rail
-164px, header 56px, log drawer 190px.
-
-## Layout
-
-```
-┌──────────────────────────────────────────────────────────┐
-│ llama.cpp Manager    ⠿ 翻譯 ep01.srt    14.2 行/秒  ◐ 日誌 │  header, always visible
-│ ● :8080 qwen3-30b   ▓▓▓▓▓▓▓▓░░░░ 62%                     │
-├───────────┬──────────────────────────────────────────────┤
-│ 工作台  ⌃1 │                                              │
-│ 伺服器  ⌃2 │              active surface                  │
-│ 字幕    ⌃3●│                                              │
-│ 轉錄    ⌃4 │                                              │
-│ 漫畫    ⌃5 │                                              │
-├───────────┴──────────────────────────────────────────────┤
-│ ▸ 執行日誌  Ctrl+L            ! 2 筆警告／錯誤             │  drawer, collapsed
-└──────────────────────────────────────────────────────────┘
-```
-
-Replaces a five-tab notebook. Three reasons, each a real defect it fixes:
-
-1. **Run state was local.** A translation started on the Subtitle tab showed
-   its progress only there. `StatusHeader` subscribes to `run_bus`, so every
-   surface reports to one always-visible place.
-2. **The log was in five places** — four per-tab widgets plus a floating debug
-   window. `LogDrawer` is one view with the channel as a filter, detachable to
-   its own window for a second monitor.
-3. **Tabs cannot show activity behind them.** Each nav item carries a live dot.
-
-Surfaces are plain `ttk.Frame`s registered with the shell, so they stay
-independently constructible. A surface may implement `on_surface_shown()` to
-refresh on entry — this replaces the old `<<NotebookTabChanged>>` index routing.
-
-**Keyboard:** `Ctrl+1`–`Ctrl+5` surfaces · `Ctrl+L` log · `Ctrl+Shift+T` theme.
-Shortcuts are printed in the nav rail, because an undiscoverable shortcut is
-one nobody uses.
-
-## Components
-
-All in `ui_kit.py`. Compose into a component's `.body`, never into the
-component itself.
-
-| Component | Purpose |
-|---|---|
-| `Section` | Titled panel: heading, optional description, trailing control, body. Replaces `LabelFrame` |
-| `Disclosure` | Section that starts collapsed. For settings touched monthly |
-| `FieldGrid` | Label-and-control rows on one aligned grid, 1–2 columns, optional per-field hint |
-| `StatusLine` | Glyph + text + semantic color. The app's one status primitive |
-| `ActionBar` | Run controls: `primary()` / `danger()` right, `secondary()` / `ghost()` left |
-| `SegmentedControl` | 2–4 exclusive options, visible without a click. Value and label are separate |
-| `Readout` | Labelled numeric value in mono, for live metrics |
-| `ValidatedSpin` | Numeric field that marks itself and names itself on bad input |
-| `EmptyState` | Teaches the surface: title, explanation, resolving action |
-| `ScrollArea` | Scrollable region with all three platform wheel bindings |
-| `Spinner` | The one animated element |
-| `chip()` / `hairline()` / `labelled_scale()` | Status pill, 1px rule, scale + mono readout |
-
-### Button hierarchy
-
-One primary per surface, for the action that surface exists to perform.
-
-`Accent.TButton` filled accent (primary) · `TButton` bordered (secondary) ·
-`Danger.TButton` bordered, danger ink (stop/cancel/delete) · `Ghost.TButton`
-borderless (browse, scan, tertiary).
-
-Every interactive style defines default, hover, pressed, disabled and focus.
-
-## Motion
-
-Tk has no transitions, and that limit is useful: it rules out decorative
-animation and leaves only the case the product register allows — conveying that
-work is in progress.
-
-- **The run spinner**, 10 braille frames at 120ms, in the header while a run is
-  active. That is the entire motion vocabulary.
-- **Reduced motion:** Tk has no `prefers-reduced-motion`, so `ui.reduce_motion`
-  in config.json replaces the animation with a static `●`.
-- Progress bars recolor to `ok` / `warn` / `danger` on completion, so the bar
-  the operator is already watching reports the outcome.
-
-## Working on this
-
-```bash
-python tools/preview_ui.py            # component gallery, all states, both themes
-python tools/preview_ui.py --theme light
-python tools/preview_ui.py --audit    # contrast report, non-zero on failure
-python tools/preview_ui.py --app      # the real application
-```
-
-The gallery stubs `tkinterdnd2` and `Pillow`, so the design can be reviewed on
-a machine that isn't the Windows box this app ships to. `--app` needs the real
-dependencies.
-
-**Rules of thumb**
-
-- Need a color? Add a role to `Palette` in both palettes and re-run `--audit`.
-- Need a size? Use a `SPACE` step. If none fits, the layout is probably wrong.
-- Building a form? `FieldGrid`. Grouping it? `Section`. Rarely used? `Disclosure`.
-- Reporting state? `StatusLine` or `run_bus` — never `foreground="red"`.
-- Storing a choice? Stable value in the variable, label only in the UI.
+- [`ui_tokens.py`](ui_tokens.py) — OKLCH palettes, type scale, spacing, radii, contrast audit
+- [`ui_qt/theme.py`](ui_qt/theme.py) — `ThemeManager`, QSS generator, font scaling
+- [`ui_qt/widgets.py`](ui_qt/widgets.py) — `BusBridge`, `CardFrame`, `StatusPill`, `SegmentedControl`, `CollapsibleSection`, `MetricTile`, `InlineBanner`, `FileQueueWidget` (native Qt drag-and-drop), `StickyFooterBar`
+- [`ui_qt/shell.py`](ui_qt/shell.py) — `MainWindow`, `TopHeaderBar`, `SidebarNav`, `LogDrawer`, `LogView`, tray notifications
+- [`ui_qt/home_page.py`](ui_qt/home_page.py) — Dual LLM + ASR start/switch/stop, live RAM/CPU telemetry, quick drop & launch
+- [`ui_qt/pipeline_page.py`](ui_qt/pipeline_page.py) — Unified `轉錄 → 翻譯` workspace
+- [`ui_qt/whisper_page.py`](ui_qt/whisper_page.py) — Local media & `yt-dlp` URL transcription
+- [`ui_qt/subtitle_page.py`](ui_qt/subtitle_page.py) — Batch `.srt`/`.txt` translation
+- [`ui_qt/manga_page.py`](ui_qt/manga_page.py) — Experimental Manga OCR/translation with collapsible config drawer and zoomable preview
+- [`ui_qt/settings_page.py`](ui_qt/settings_page.py) & [`ui_qt/setup_wizard.py`](ui_qt/setup_wizard.py) — Unified tools, LLM/remote profiles, ASR/silence splitting, UI preferences, and 3-step setup wizard

@@ -1,156 +1,239 @@
-"""Small native-Tk tests for the manga tab's UI/worker boundary."""
-
-import copy
-import tkinter as tk
+"""PySide6 UI tests for ui_qt.manga_page.MangaPage."""
+import json
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
+from PIL import Image
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
-from config_manager import ConfigManager, DEFAULT_CONFIG
-from manga_tab import MangaTab
+from config_manager import ConfigManager
 from manga.runner import RunSnapshot
-from ui_theme import apply_theme
+from manga.store import write_json
+from ui_helpers import CHANNEL_MANGA, run_bus
+from ui_qt.manga_page import MangaPage
 
 
 @pytest.fixture(scope="module")
-def tk_root():
+def qt_app():
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    return app
+
+
+def _make_config(tmp_path: Path) -> ConfigManager:
+    cfg = tmp_path / "config.json"
+    cfg.write_text("{}", encoding="utf-8")
+    cm = ConfigManager(config_path=cfg)
+    cm.load()
+    return cm
+
+
+def _make_valid_manga_assets(tmp_path: Path):
+    exe = tmp_path / "llama-server"
+    ocr = tmp_path / "ocr.gguf"
+    mm = tmp_path / "ocr-mmproj.gguf"
+    trans = tmp_path / "trans.gguf"
+    for f in (exe, ocr, mm, trans):
+        f.write_bytes(b"bin")
+    p1 = tmp_path / "001.png"
+    p2 = tmp_path / "002.png"
+    for p in (p1, p2):
+        Image.new("RGB", (32, 32), color=(240, 240, 240)).save(p)
+    out = tmp_path / "out"
+    out.mkdir()
+    return {
+        "exe": exe,
+        "ocr": ocr,
+        "mm": mm,
+        "trans": trans,
+        "p1": p1,
+        "p2": p2,
+        "out": out,
+    }
+
+
+def _configure_page_inputs(page: MangaPage, assets: dict) -> None:
+    page._text_edits["executable"].setText(str(assets["exe"]))
+    page._text_edits["ocr_model"].setText(str(assets["ocr"]))
+    page._text_edits["mmproj"].setText(str(assets["mm"]))
+    page._text_edits["translation_model"].setText(str(assets["trans"]))
+    page._text_edits["output"].setText(str(assets["out"]))
+    page.device_combo.setCurrentText("Vulkan0")
+
+
+def test_manga_page_add_reorder_remove_and_preview(qt_app, tmp_path, monkeypatch):
+    cm = _make_config(tmp_path)
+    assets = _make_valid_manga_assets(tmp_path)
+    page = MangaPage(MagicMock(), cm)
+    page._poll_timer.stop()
+
+    monkeypatch.setattr(
+        QFileDialog,
+        "getOpenFileNames",
+        lambda *_a, **_kw: ([str(assets["p1"]), str(assets["p2"])], "Images"),
+    )
     try:
-        root = tk.Tk()
-    except tk.TclError as exc:
-        pytest.skip(f"Tk display/runtime unavailable: {exc}")
-    root.withdraw()
-    apply_theme(root)
-    yield root
-    root.destroy()
+        page.add_files()
+        assert page.files == [str(assets["p1"]), str(assets["p2"])]
+        assert page.pages_list.count() == 2
+
+        page.pages_list.setCurrentRow(0)
+        page.move(1)
+        assert page.files == [str(assets["p2"]), str(assets["p1"])]
+        assert page.pages_list.currentRow() == 1
+
+        page.pages_list.item(1).setSelected(True)
+        page.remove()
+        assert page.files == [str(assets["p2"])]
+        assert page.pages_list.count() == 1
+    finally:
+        page.close()
+        page.deleteLater()
+        qt_app.processEvents()
 
 
-@pytest.fixture
-def tab(tk_root, tmp_path):
-    config = ConfigManager(str(tmp_path / "config.json"))
-    # Keep the fixture's config entirely in memory; the tab may still call set().
-    config._config = copy.deepcopy(DEFAULT_CONFIG)
-    config._save_to_file = Mock()
-    instance = MangaTab(tk_root, Mock(), config)
-    tk_root.update_idletasks()
-    yield instance
-    instance.destroy()
+def test_manga_page_start_builds_snapshot_and_poll_ignores_stale_run_id(qt_app, tmp_path, monkeypatch):
+    cm = _make_config(tmp_path)
+    assets = _make_valid_manga_assets(tmp_path)
+    page = MangaPage(MagicMock(), cm)
+    page._poll_timer.stop()
+    _configure_page_inputs(page, assets)
+    page.files = [str(assets["p1"])]
+    page.refresh_pages()
+    page.mode_seg.set_value("ocr")
+    page.direction_seg.set_value("ltr")
+    page.group_seg.set_value("page")
+    page.review_check.setChecked(True)
+    page.two_step_check.setChecked(True)
 
+    captured_snapshots = []
 
-def test_pages_can_be_added_reordered_and_removed_without_worker(tab, tmp_path):
-    first = tmp_path / "一.png"
-    second = tmp_path / "二.png"
-    first.write_bytes(b"image")
-    second.write_bytes(b"image")
-    tab.files = [str(first), str(second)]
-    tab.refresh_pages()
-    assert tab.pages.size() == 2
-    tab.pages.selection_set(1)
-    tab.move(-1)
-    assert tab.files == [str(second), str(first)]
-    tab.pages.selection_clear(0, "end")
-    tab.pages.selection_set(0)
-    tab.remove()
-    assert tab.files == [str(first)]
+    class _FakeRunner:
+        def __init__(self, server, snapshot, notify):
+            captured_snapshots.append(snapshot)
+            self.notify = notify
+            self.cancelled = False
 
+        def cancel(self):
+            self.cancelled = True
 
-def test_start_builds_immutable_snapshot_and_worker_does_not_read_tk_variables(tab, tmp_path):
-    tab.files = [str(tmp_path / "page.png")]
-    tab.vars["output"].set(str(tmp_path / "out"))
-    tab.vars["executable"].set(str(tmp_path / "llama-server"))
-    tab.vars["device"].set("Vulkan0")
-    for name in ("ocr.gguf", "mmproj.gguf", "translate.gguf"):
-        (tmp_path / name).write_bytes(b"gguf")
-    tab.vars["ocr_model"].set(str(tmp_path / "ocr.gguf"))
-    tab.vars["mmproj"].set(str(tmp_path / "mmproj.gguf"))
-    tab.vars["translation_model"].set(str(tmp_path / "translate.gguf"))
-    runner = Mock()
-    runner.run = Mock()
-    threads = []
-
-    class ImmediateThread:
-        def __init__(self, **kwargs):
-            threads.append(kwargs)
-
-        def start(self):
+        def run(self):
             pass
 
-    with patch("manga_tab.MangaRunner", return_value=runner) as runner_cls, \
-         patch("manga_tab.threading.Thread", ImmediateThread):
-        tab.start()
-    snapshot = runner_cls.call_args.args[1]
-    assert isinstance(snapshot, RunSnapshot)
-    assert snapshot.files == (str(tmp_path / "page.png"),)
-    assert snapshot.device == "Vulkan0"
-    assert snapshot.run_id == tab.run_id
-    tab.vars["device"].set("Vulkan9")
-    tab.files.append(str(tmp_path / "later.png"))
-    assert snapshot.device == "Vulkan0"
-    assert snapshot.files == (str(tmp_path / "page.png"),)
-    assert threads and threads[0]["target"] == runner.run
+    monkeypatch.setattr("ui_qt.manga_page.MangaRunner", _FakeRunner)
+    try:
+        with patch("ui_qt.manga_page.threading.Thread") as thread_cls:
+            page.start()
+            thread_cls.return_value.start.assert_called_once()
+
+        assert page.active is True
+        assert page.run_id == 1
+        assert len(captured_snapshots) == 1
+        snap = captured_snapshots[0]
+        assert isinstance(snap, RunSnapshot)
+        assert snap.files == (str(assets["p1"]),)
+        assert snap.mode == "ocr"
+        assert snap.direction == "ltr"
+        assert snap.independent is True
+        assert snap.review is True
+        assert snap.two_step is True
+        assert cm.get("manga.device") == "Vulkan0"
+
+        # Save correction blocked while active
+        page.page_location = (assets["out"] / "doc", "p1")
+        with patch("ui_qt.manga_page.correct_page") as mock_correct:
+            page.save_correction()
+            mock_correct.assert_not_called()
+
+        # Cancel forwards to runner
+        page.cancel()
+        assert page.runner.cancelled is True
+
+        # Stale event with run_id != page.run_id is ignored
+        page.events.put({"run_id": 0, "stage": "loading", "model": "stale-model"})
+        page.poll()
+        assert "stale-model" not in page.footer.status_line.text
+    finally:
+        run_bus.clear(CHANNEL_MANGA)
+        page.close()
+        page.deleteLater()
+        qt_app.processEvents()
 
 
-def test_late_done_event_is_ignored_but_current_done_releases_active(tab):
-    tab.run_id = 2
-    tab.active = True
-    tab.events.put({"run_id": 1, "stage": "done", "report": {"status": "completed", "failures": 0, "stages": [], "restore_error": None}})
-    tab.poll()
-    assert tab.active is True
-    tab.events.put({"run_id": 2, "stage": "done", "report": {"status": "completed", "failures": 0, "stages": [], "restore_error": None}})
-    tab.poll()
-    assert tab.active is False
+def test_manga_page_discover_load_job_and_numeric_validation(qt_app, tmp_path, monkeypatch):
+    cm = _make_config(tmp_path)
+    assets = _make_valid_manga_assets(tmp_path)
+    page = MangaPage(MagicMock(), cm)
+    page._poll_timer.stop()
+    _configure_page_inputs(page, assets)
 
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda _p, t, m: warnings.append((t, m)))
 
-def test_cancel_requests_stopping_and_correction_is_blocked_while_active(tab):
-    runner = Mock()
-    tab.runner, tab.active = runner, True
-    tab.cancel()
-    runner.cancel.assert_called_once_with()
-    assert "停止中" in tab.status.get()
-    tab.page_location = (Path("unused"), "a" * 24)
-    with patch("manga_tab.correct_page") as correct:
-        tab.save_correction()
-    correct.assert_not_called()
+    try:
+        # Invalid numeric field rejects start() and marks field invalid
+        page._numeric["ocr_context"].edit.setText("not-a-number")
+        page.start()
+        assert not page.active
+        assert len(warnings) == 1
+        assert page._numeric["ocr_context"].edit.property("invalid") is True
 
+        # Tokens >= context fails validation
+        page._numeric["ocr_context"].edit.setText("4096")
+        page._numeric["ocr_tokens"].edit.setText("4096")
+        page.start()
+        assert not page.active
+        assert len(warnings) == 2
 
-def test_device_discovery_runs_off_ui_callback_and_queues_combobox_update(tab):
-    tab.vars["executable"].set("runtime")
+        # Discover devices populates combo via queue + poll()
+        with patch(
+            "ui_qt.manga_page.inspect_runtime",
+            return_value={"version": "v1", "device_list": "Vulkan1", "devices": ["Vulkan1", "Vulkan0"]},
+        ):
+            page.events.put(
+                {
+                    "run_id": page.run_id,
+                    "stage": "devices",
+                    "info": {"version": "v1", "device_list": "Vulkan1", "devices": ["Vulkan1", "Vulkan0"]},
+                }
+            )
+            page.poll()
+        assert [page.device_combo.itemText(i) for i in range(page.device_combo.count())] == ["Vulkan1", "Vulkan0"]
 
-    class ImmediateThread:
-        def __init__(self, target, daemon=True):
-            self.target = target
-
-        def start(self):
-            self.target()
-
-    info = {"devices": ["Vulkan0", "Vulkan1"], "version": "llama.cpp", "device_list": "Vulkan0 Vulkan1"}
-    with patch("manga_tab.inspect_runtime", return_value=info), \
-         patch("manga_tab.threading.Thread", ImmediateThread):
-        tab.discover()
-    tab.poll()
-    assert tuple(tab.device_combo.cget("values")) == ("Vulkan0", "Vulkan1")
-    assert tab.vars["device"].get() == "Vulkan0"
-    assert "未驗證" in tab.status.get()
-
-def test_job_reload_restores_order_profiles_and_mode(tab, tmp_path):
-    from dataclasses import asdict
-    from manga.runtime import Profile
-    from manga.store import write_json
-    snapshot = RunSnapshot(('page10.png', 'page2.png'), str(tmp_path / 'output'),
-        'runtime', 'Vulkan1', Profile('ocr', 'mmproj'), Profile('translation'),
-        mode='retranslate', independent=True, two_step=True)
-    path = tmp_path / 'manga-job.json'
-    write_json(path, asdict(snapshot))
-    with patch('manga_tab.filedialog.askopenfilename', return_value=str(path)):
-        tab.load_job()
-    assert tab.files == ['page10.png', 'page2.png']
-    assert tab.mode.get() == 'retranslate'
-    assert tab.vars['mmproj'].get() == 'mmproj'
-    assert tab.vars['device'].get() == 'Vulkan1'
-    assert tab.group.get() == 'page'
-    assert tab.two_step.get()
-
-
-def test_manga_controls_fit_existing_minimum_window_width(tab):
-    tab.update_idletasks()
-    assert tab.winfo_reqwidth() <= 960
+        # load_job restores full state
+        job_path = tmp_path / "manga-job.json"
+        write_json(
+            job_path,
+            {
+                "files": [str(assets["p1"])],
+                "executable": str(assets["exe"]),
+                "output": str(assets["out"]),
+                "source": "en",
+                "locale": "zh-tw",
+                "device": "Vulkan1",
+                "ocr": {"model": str(assets["ocr"]), "mmproj": str(assets["mm"]), "context": 8192, "max_tokens": 2048, "temperature": 0.1},
+                "translation": {"model": str(assets["trans"]), "context": 16384, "max_tokens": 4096, "temperature": 0.3},
+                "mode": "retranslate",
+                "independent": True,
+                "direction": "vertical",
+                "review": True,
+                "two_step": True,
+            },
+        )
+        monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_a, **_kw: (str(job_path), ""))
+        page.load_job()
+        assert page.files == [str(assets["p1"])]
+        assert page.mode_seg.value() == "retranslate"
+        assert page.group_seg.value() == "page"
+        assert page.direction_seg.value() == "vertical"
+        assert page.review_check.isChecked()
+        assert page.two_step_check.isChecked()
+        assert page._numeric["translation_context"].edit.text() == "16384"
+        assert page._text_edits["source"].text() == "en"
+    finally:
+        run_bus.clear(CHANNEL_MANGA)
+        page.close()
+        page.deleteLater()
+        qt_app.processEvents()

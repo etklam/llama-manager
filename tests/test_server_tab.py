@@ -1,345 +1,289 @@
-"""Headless tests for ServerTab presets and automatic model switching."""
-import tkinter as tk
+"""Unit and PySide6 UI tests for server_service and ui_qt.home_page."""
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock
 
-from server_tab import (
+import pytest
+from PySide6.QtWidgets import QApplication, QMessageBox
+
+from asr_target import BACKEND_QWEN3_ASR_API, BACKEND_WHISPER_CLI, current_asr_backend
+from config_manager import ConfigManager
+from llm_target import MODE_LOCAL, MODE_REMOTE, current_mode
+from server_service import (
     CHAT_PRESET,
     CONTEXT_SIZE_OPTIONS,
     LONG_CONTEXT_PRESET,
+    ManagedASRService,
+    ManagedLLMService,
     TRANSLATION_PRESET,
-    ServerTab,
+    detect_active_preset,
+    release_workstation_memory,
+    suggest_mmproj_for_model,
 )
+from ui_qt.home_page import HomePage
 
 
-class FakeVar:
-    def __init__(self, value=None):
-        self.value = value
-
-    def get(self):
-        return self.value
-
-    def set(self, value):
-        self.value = value
+@pytest.fixture(scope="module")
+def qt_app():
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    return app
 
 
-class ClearedSpinboxVar:
-    """Simulates an IntVar read after the user empties the spinbox field."""
-
-    def get(self):
-        raise tk.TclError('expected integer but got ""')
-
-    def set(self, value):
-        pass
+def _make_config(tmp_path: Path) -> ConfigManager:
+    cfg = tmp_path / "config.json"
+    cfg.write_text("{}", encoding="utf-8")
+    cm = ConfigManager(config_path=cfg)
+    cm.load()
+    return cm
 
 
-class FakeConfig:
-    def __init__(self, values=None):
-        self.values = dict(values or {})
+def _make_fake_server():
+    srv = MagicMock()
+    srv.running = False
+    srv.port = None
+    srv.executable = Path("llama-server")
+    srv._process = None
 
-    def get(self, key, default=None):
-        return self.values.get(key, default)
+    def _start(**kwargs):
+        srv.running = True
+        srv.port = kwargs.get("port")
 
-    def set(self, key, value):
-        self.values[key] = value
+    def _stop():
+        srv.running = False
+        srv.port = None
 
-
-class FakeServer:
-    def __init__(self, running=False, events=None):
-        self.running = running
-        self.events = events if events is not None else []
-        self.start_kwargs = None
-
-    def stop(self):
-        self.events.append("stop")
-        self.running = False
-
-    def start(self, **kwargs):
-        self.events.append("start")
-        self.start_kwargs = kwargs
-        self.running = True
+    srv.start.side_effect = _start
+    srv.stop.side_effect = _stop
+    srv.force_stop.side_effect = _stop
+    return srv
 
 
-def _make_tab(model_path: Path, *, server=None, active_model=None):
-    tab = object.__new__(ServerTab)
-    tab._server = server or FakeServer()
-    tab._models = Mock()
-    tab._models.get_model_path.return_value = str(model_path)
-    tab._config = FakeConfig({
-        "server.host": "0.0.0.0",
-        "server.gpu_layers": 99,
-        "server.context_size": 16384,
-        "server.batch_size": 512,
-        "server.parallel": 3,
-        "server.flash_attn": True,
-        "server.cont_batching": True,
-        "server.cache_type_k": "q8_0",
-        "server.cache_type_v": "q8_0",
-        "server.dflash_enabled": False,
-        "server.dflash_model_path": "",
-        "server.dflash_n_max": 6,
-        "server.dflash_gpu_layers": "all",
-        "server.dflash_device": "Vulkan0",
-        "server.mmproj_path": "",
-    })
-    tab._base_dir = model_path.parent
-    tab._active_model_name = active_model
-    tab._monitor_running = False
-    tab._monitor_generation = 0
-    tab._on_server_state_changed = Mock()
-
-    tab.model_var = FakeVar("new-model")
-    tab.port_var = FakeVar(8080)
-    tab.gpu_layers_var = FakeVar(99)
-    tab.context_var = FakeVar(16384)
-    tab.batch_var = FakeVar(512)
-    tab.parallel_var = FakeVar(3)
-    tab.flash_attn_var = FakeVar(True)
-    tab.cache_type_k_var = FakeVar("q8_0")
-    tab.cache_type_v_var = FakeVar("q8_0")
-    tab.dflash_enabled_var = FakeVar(False)
-    tab.dflash_model_path_var = FakeVar("")
-    tab.dflash_n_max_var = FakeVar(6)
-    tab.mmproj_path_var = FakeVar("")
-
-    tab.start_button = Mock()
-    tab.stop_button = Mock()
-    tab.status_label = Mock()
-    tab.start_resource_monitor = Mock()
-    tab.stop_resource_monitor = Mock()
-    tab.log = Mock()
-    return tab
+def _make_fake_models(model_paths: dict[str, Path]):
+    reg = MagicMock()
+    reg.scan_dir = next(iter(model_paths.values())).parent if model_paths else Path(".")
+    reg.list_models.return_value = [
+        {"name": name, "size": "4.0 GB", "format": "GGUF", "path": str(path)}
+        for name, path in model_paths.items()
+    ]
+    reg.get_model_path.side_effect = lambda name: str(model_paths[name]) if name in model_paths else None
+    return reg
 
 
-class TestServerPresets:
-    def test_translation_preset_updates_fields_and_config(self, tmp_path):
-        tab = _make_tab(tmp_path / "model.gguf")
+# ------------------------------------------------------------------ presets & helpers
+def test_preset_constants_and_detection(tmp_path):
+    assert CONTEXT_SIZE_OPTIONS == (512, 1024, 2048, 4096, 8192, 16384, 32768, 49152, 65536, 98304, 131072)
+    assert TRANSLATION_PRESET["context_size"] == 16384
+    assert TRANSLATION_PRESET["parallel"] == 3
+    assert CHAT_PRESET["context_size"] == 32768
+    assert CHAT_PRESET["parallel"] == 2
+    assert LONG_CONTEXT_PRESET["context_size"] == 131072
+    assert LONG_CONTEXT_PRESET["parallel"] == 1
 
-        tab._apply_translation_preset()
+    cm = _make_config(tmp_path)
+    llm_svc = ManagedLLMService(_make_fake_server(), _make_fake_models({}), cm)
 
-        assert tab.context_var.get() == 16384
-        assert tab.batch_var.get() == 512
-        assert tab.parallel_var.get() == 3
-        assert tab.flash_attn_var.get() is True
-        assert tab.cache_type_k_var.get() == "q8_0"
-        assert tab.cache_type_v_var.get() == "q8_0"
-        for key, value in TRANSLATION_PRESET.items():
-            assert tab._config.get(f"server.{key}") == value
+    llm_svc.apply_preset("chat")
+    assert detect_active_preset(cm) == "chat"
+    assert cm.get("ui.max_workers") == 2
 
-    def test_preset_binds_translation_workers_to_slot_count(self, tmp_path):
-        """A preset configures both sides of the concurrency pairing.
+    llm_svc.apply_preset("long_context")
+    assert detect_active_preset(cm) == "long_context"
+    assert cm.get("ui.max_workers") == 1
 
-        The worker count lives on the Subtitle tab and the slot count here, so
-        they used to drift: the default 3 workers against a 1-slot server queues
-        two of every three requests, which reads as parallel in the log while
-        being serial in fact.
-        """
-        tab = _make_tab(tmp_path / "model.gguf")
+    llm_svc.apply_preset("translation")
+    assert detect_active_preset(cm) == "translation"
+    assert cm.get("ui.max_workers") == 3
 
-        tab._apply_long_context_preset()
+    cm.set("server.context_size", 4096)
+    assert detect_active_preset(cm) is None
 
-        assert tab._config.get("server.parallel") == 1
-        assert tab._config.get("ui.max_workers") == 1
 
-    def test_each_preset_keeps_workers_equal_to_slots(self, tmp_path):
-        for apply_name, preset in (
-            ("_apply_translation_preset", TRANSLATION_PRESET),
-            ("_apply_chat_preset", CHAT_PRESET),
-            ("_apply_long_context_preset", LONG_CONTEXT_PRESET),
-        ):
-            tab = _make_tab(tmp_path / "model.gguf")
-            getattr(tab, apply_name)()
-            assert tab._config.get("ui.max_workers") == preset["parallel"]
+def test_suggest_mmproj_for_model(tmp_path):
+    model = tmp_path / "Qwen3-ASR-1.7B-Q8_0.gguf"
+    mmproj_other = tmp_path / "other-mmproj.gguf"
+    mmproj_qwen = tmp_path / "Qwen3-ASR-mmproj-f16.gguf"
+    model.write_bytes(b"gguf")
+    mmproj_other.write_bytes(b"mm")
+    mmproj_qwen.write_bytes(b"mm")
 
-    def test_chat_preset_updates_fields_and_config(self, tmp_path):
-        tab = _make_tab(tmp_path / "model.gguf")
+    assert suggest_mmproj_for_model(model) == str(mmproj_qwen)
+    assert suggest_mmproj_for_model("") == ""
+    sub = tmp_path / "fallback_dir"
+    sub.mkdir()
+    fb = sub / "fallback-mmproj.gguf"
+    fb.write_bytes(b"fb")
+    assert suggest_mmproj_for_model(sub / "missing.gguf") == str(fb)
 
-        tab._apply_chat_preset()
 
-        assert tab.context_var.get() == 32768
-        assert tab.batch_var.get() == 512
-        assert tab.parallel_var.get() == 2
-        assert tab.flash_attn_var.get() is True
-        assert tab.cache_type_k_var.get() == "q8_0"
-        assert tab.cache_type_v_var.get() == "q8_0"
-        for key, value in CHAT_PRESET.items():
-            assert tab._config.get(f"server.{key}") == value
+# ------------------------------------------------------------------ ManagedLLMService
+def test_managed_llm_start_switch_stop_and_conflict(tmp_path):
+    cm = _make_config(tmp_path)
+    m1 = tmp_path / "Model-A.gguf"
+    m2 = tmp_path / "Model-B.gguf"
+    m1.write_bytes(b"a")
+    m2.write_bytes(b"b")
 
-    def test_chat_preset_sits_between_translation_and_long_context(self):
-        assert (
-            TRANSLATION_PRESET["context_size"]
-            < CHAT_PRESET["context_size"]
-            < LONG_CONTEXT_PRESET["context_size"]
+    srv = _make_fake_server()
+    svc = ManagedLLMService(srv, _make_fake_models({"Model-A": m1, "Model-B": m2}), cm)
+
+    with pytest.raises(ValueError, match="連接埠 8081"):
+        svc.start_or_switch("Model-A", port=8081, other_running_port=8081)
+
+    assert svc.start_or_switch("Model-A", port=8080) == "started"
+    assert svc.running is True
+    assert svc.active_model_name == "Model-A"
+    assert cm.get("ui.last_model") == "Model-A"
+
+    assert svc.start_or_switch("Model-A", port=8080) == "already_running"
+    assert srv.start.call_count == 1
+
+    assert svc.start_or_switch("Model-B", port=8080) == "started"
+    assert srv.stop.call_count == 1
+    assert srv.start.call_count == 2
+    assert svc.active_model_name == "Model-B"
+
+    # Simulate unexpected process exit
+    srv.running = False
+    srv.port = None
+    assert svc.check_alive() is False
+    assert svc.active_model_name is None
+
+    with pytest.raises(FileNotFoundError):
+        svc.start_or_switch("Nonexistent")
+
+
+# ------------------------------------------------------------------ ManagedASRService
+def test_managed_asr_start_syncs_qwen3_config_and_rejects_conflicts(tmp_path):
+    cm = _make_config(tmp_path)
+    asr_model = tmp_path / "Qwen3-ASR.gguf"
+    asr_mmproj = tmp_path / "Qwen3-ASR-mmproj.gguf"
+    asr_model.write_bytes(b"asr")
+    asr_mmproj.write_bytes(b"mm")
+
+    asr_srv = _make_fake_server()
+    asr_svc = ManagedASRService(asr_srv, cm)
+
+    with pytest.raises(ValueError, match="連接埠 8080"):
+        asr_svc.start(model_path=str(asr_model), port=8080, other_running_port=8080)
+
+    with pytest.raises(FileNotFoundError, match="找不到 ASR 模型檔案"):
+        asr_svc.start(model_path=str(tmp_path / "missing.gguf"), port=8081)
+
+    with pytest.raises(FileNotFoundError, match="找不到 ASR mmproj 檔案"):
+        asr_svc.start(
+            model_path=str(asr_model),
+            mmproj_path=str(tmp_path / "missing-mm.gguf"),
+            port=8081,
         )
 
-    def test_context_options_top_out_at_128k(self):
-        assert max(CONTEXT_SIZE_OPTIONS) == 131072
+    assert asr_svc.start(
+        model_path=str(asr_model),
+        mmproj_path=str(asr_mmproj),
+        port=8081,
+        device="Vulkan1",
+        model_alias="qwen3-asr-local",
+    ) == "started"
+    assert asr_svc.running is True
+    assert asr_svc.port == 8081
+    assert cm.get("whisper.backend") == BACKEND_QWEN3_ASR_API
+    assert cm.get("whisper.qwen3_asr.base_url") == "http://127.0.0.1:8081/v1"
+    assert cm.get("whisper.qwen3_asr.model") == "qwen3-asr-local"
+    assert cm.get("asr_server.device") == "Vulkan1"
 
-    def test_long_context_preset_updates_fields_and_config(self, tmp_path):
-        tab = _make_tab(tmp_path / "model.gguf")
+    kwargs = asr_srv.start.call_args.kwargs
+    assert kwargs["parallel"] == 1
+    assert kwargs["mmproj_path"] == str(asr_mmproj)
+    assert kwargs["device"] == "Vulkan1"
 
-        tab._apply_long_context_preset()
-
-        assert tab.context_var.get() == 131072
-        assert tab.batch_var.get() == 512
-        assert tab.parallel_var.get() == 1
-        assert tab.flash_attn_var.get() is True
-        assert tab.cache_type_k_var.get() == "q8_0"
-        assert tab.cache_type_v_var.get() == "q8_0"
-        for key, value in LONG_CONTEXT_PRESET.items():
-            assert tab._config.get(f"server.{key}") == value
-
-
-class TestDFlashSettings:
-    def test_auxiliary_path_is_suggested_when_config_is_empty(self, tmp_path):
-        suggested = tmp_path / "dflash-kquant.gguf"
-        suggested.write_bytes(b"gguf")
-        tab = _make_tab(tmp_path / "model.gguf")
-
-        assert tab._initial_auxiliary_path(
-            "server.dflash_model_path", "dflash-kquant.gguf"
-        ) == str(suggested)
-
-    def test_configured_auxiliary_path_wins_over_suggestion(self, tmp_path):
-        suggested = tmp_path / "mmproj-kquant.gguf"
-        suggested.write_bytes(b"gguf")
-        tab = _make_tab(tmp_path / "model.gguf")
-        tab._config.values["server.mmproj_path"] = "D:/custom/mmproj.gguf"
-
-        assert tab._initial_auxiliary_path(
-            "server.mmproj_path", "mmproj-kquant.gguf"
-        ) == "D:/custom/mmproj.gguf"
-
-    def test_start_persists_dflash_fields(self, tmp_path):
-        tab = _make_tab(tmp_path / "model.gguf")
-        tab.dflash_enabled_var.set(True)
-        tab.dflash_model_path_var.set("D:/models/dflash.gguf")
-        tab.dflash_n_max_var.set(9)
-        tab.mmproj_path_var.set("D:/models/mmproj.gguf")
-        tab._do_start_server = Mock(return_value=True)
-
-        tab.start_server()
-
-        assert tab._config.get("server.dflash_enabled") is True
-        assert tab._config.get("server.dflash_model_path") == "D:/models/dflash.gguf"
-        assert tab._config.get("server.dflash_n_max") == 9
-        assert tab._config.get("server.mmproj_path") == "D:/models/mmproj.gguf"
-
-    def test_dflash_with_flash_attn_off_warns_about_forced_flash_attn(self, tmp_path):
-        """ServerController forces --flash-attn on for DFlash; the tab must
-        say so instead of silently contradicting the unchecked checkbox."""
-        model_path = tmp_path / "new.gguf"
-        model_path.write_bytes(b"gguf")
-        tab = _make_tab(model_path)
-        tab._config.values["server.flash_attn"] = False
-        tab._config.values["server.dflash_enabled"] = True
-
-        assert tab._do_start_server("new-model", 8080) is True
-
-        tab.log.assert_any_call(
-            "WARNING", "DFlash 需要 flash-attn，已自動啟用 --flash-attn on")
+    assert asr_svc.stop() is True
+    assert asr_svc.running is False
 
 
-class TestStartServerValidation:
-    @patch("server_tab.messagebox.showerror")
-    def test_cleared_spinbox_shows_error_instead_of_crashing(
-            self, showerror, tmp_path):
-        tab = _make_tab(tmp_path / "model.gguf")
-        tab.dflash_n_max_var = ClearedSpinboxVar()
-        tab._do_start_server = Mock(return_value=True)
+def test_release_workstation_memory_stops_both_servers(tmp_path):
+    cm = _make_config(tmp_path)
+    llm_model = tmp_path / "L.gguf"
+    asr_model = tmp_path / "A.gguf"
+    llm_model.write_bytes(b"l")
+    asr_model.write_bytes(b"a")
 
-        tab.start_server()
+    llm_svc = ManagedLLMService(_make_fake_server(), _make_fake_models({"L": llm_model}), cm)
+    asr_svc = ManagedASRService(_make_fake_server(), cm)
+    llm_svc.start_or_switch("L", port=8080)
+    asr_svc.start(model_path=str(asr_model), port=8081)
 
-        showerror.assert_called_once()
-        tab._do_start_server.assert_not_called()
+    _avail, total, stopped = release_workstation_memory(llm_svc, asr_svc)
+    assert total > 0
+    assert stopped == 2
+    assert llm_svc.running is False
+    assert asr_svc.running is False
 
-
-class TestAutomaticModelSwitch:
-    @patch("server_tab.messagebox.showwarning")
-    def test_same_running_model_is_not_restarted(self, showwarning, tmp_path):
-        server = FakeServer(running=True)
-        tab = _make_tab(
-            tmp_path / "model.gguf", server=server, active_model="new-model"
-        )
-
-        tab.start_server()
-
-        showwarning.assert_called_once()
-        assert server.events == []
-
-    @patch("server_tab.gc.collect")
-    def test_switch_stops_collects_then_starts_new_model(self, collect, tmp_path):
-        model_path = tmp_path / "new.gguf"
-        model_path.write_bytes(b"gguf")
-        events = []
-        server = FakeServer(running=True, events=events)
-        tab = _make_tab(model_path, server=server, active_model="old-model")
-        collect.side_effect = lambda: events.append("gc")
-
-        assert tab._do_start_server("new-model", 8080) is True
-
-        assert events == ["stop", "gc", "start"]
-        assert tab._active_model_name == "new-model"
-        assert server.start_kwargs["model_path"] == str(model_path)
-        assert server.start_kwargs["parallel"] == 3
-        assert server.start_kwargs["cache_type_k"] == "q8_0"
-        assert server.start_kwargs["dflash_enabled"] is False
-        assert server.start_kwargs["dflash_model_path"] == ""
-        assert server.start_kwargs["dflash_n_max"] == 6
-        assert server.start_kwargs["dflash_gpu_layers"] == "all"
-        assert server.start_kwargs["dflash_device"] == "Vulkan0"
-        assert server.start_kwargs["mmproj_path"] == ""
-        tab.start_button.config.assert_called_with(
-            state="normal", text="切換模型"
-        )
-        tab._on_server_state_changed.assert_any_call(False, None, None)
-        tab._on_server_state_changed.assert_any_call(
-            True, "new-model", 8080
-        )
-
-    @patch("server_tab.messagebox.showerror")
-    @patch("server_tab.gc.collect")
-    def test_failed_stop_cancels_switch(self, collect, showerror, tmp_path):
-        model_path = tmp_path / "new.gguf"
-        model_path.write_bytes(b"gguf")
-        server = FakeServer(running=True)
-        server.stop = Mock(side_effect=RuntimeError("cannot stop"))
-        tab = _make_tab(model_path, server=server, active_model="old-model")
-
-        assert tab._do_start_server("new-model", 8080) is False
-
-        showerror.assert_called_once()
-        collect.assert_not_called()
-        assert "start" not in server.events
-        assert tab._active_model_name == "old-model"
-
-    def test_manual_stop_resets_active_model_and_button(self, tmp_path):
-        server = FakeServer(running=True)
-        tab = _make_tab(
-            tmp_path / "model.gguf", server=server, active_model="old-model"
-        )
-
-        assert tab._do_stop_server() is True
-
-        assert tab._active_model_name is None
-        tab.start_button.config.assert_called_with(
-            state="normal", text="啟動伺服器"
-        )
-        tab.stop_button.config.assert_called_with(state="disabled")
+    _avail2, _total2, stopped2 = release_workstation_memory(llm_svc, asr_svc)
+    assert stopped2 == 0
 
 
-class TestResourceMonitorGeneration:
-    @patch("server_tab.threading.Thread")
-    def test_restart_uses_new_generation_to_retire_old_thread(self, thread, tmp_path):
-        tab = _make_tab(tmp_path / "model.gguf")
+# ------------------------------------------------------------------ HomePage PySide6 UI
+def test_home_page_dual_server_controls_modes_and_port_banner(qt_app, tmp_path, monkeypatch):
+    cm = _make_config(tmp_path)
+    llm_model = tmp_path / "Qwen-7B.gguf"
+    asr_model = tmp_path / "Qwen3-ASR.gguf"
+    llm_model.write_bytes(b"l")
+    asr_model.write_bytes(b"a")
+    cm.set("asr_server.model_path", str(asr_model))
 
-        ServerTab.start_resource_monitor(tab)
-        first_generation = thread.call_args.kwargs["args"][0]
-        ServerTab.stop_resource_monitor(tab)
-        ServerTab.start_resource_monitor(tab)
-        second_generation = thread.call_args.kwargs["args"][0]
+    llm_svc = ManagedLLMService(_make_fake_server(), _make_fake_models({"Qwen-7B": llm_model}), cm)
+    asr_svc = ManagedASRService(_make_fake_server(), cm)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **kw: QMessageBox.Ok)
 
-        assert first_generation == 1
-        assert second_generation == 3
-        assert second_generation != first_generation
-        assert thread.return_value.start.call_count == 2
+    page = HomePage(
+        config_manager=cm,
+        llm_service=llm_svc,
+        asr_service=asr_svc,
+        get_whisper_models=lambda _scan: [{"name": "ggml-large-v3", "size": "3 GB"}],
+    )
+    try:
+        page._poll_timer.stop()
+
+        # Modes toggle cleanly
+        page._on_llm_mode_changed(MODE_REMOTE)
+        assert current_mode(cm) == MODE_REMOTE
+        assert page._llm_stack.currentIndex() == 1
+        page._on_llm_mode_changed(MODE_LOCAL)
+        assert current_mode(cm) == MODE_LOCAL
+        assert page._llm_stack.currentIndex() == 0
+
+        page._on_asr_mode_changed("whisper_cli")
+        assert current_asr_backend(cm) == BACKEND_WHISPER_CLI
+        assert page._asr_stack.currentIndex() == 2
+        page._on_asr_mode_changed("local_server")
+        assert current_asr_backend(cm) == BACKEND_QWEN3_ASR_API
+        assert page._asr_stack.currentIndex() == 0
+
+        # Port conflict banner reacts to equal ports when both are local
+        page._asr_port_spin.setValue(8080)
+        assert not page._asr_port_banner.isHidden()
+        page._asr_port_spin.setValue(8081)
+        assert page._asr_port_banner.isHidden()
+
+        # Presets update config and active property
+        page._apply_preset("chat")
+        assert detect_active_preset(cm) == "chat"
+        assert page._preset_buttons["chat"].property("active") is True
+        assert page._preset_buttons["translation"].property("active") is False
+
+        # Start LLM + ASR via service and verify UI badges & buttons sync
+        llm_svc.start_or_switch("Qwen-7B", port=8080)
+        asr_svc.start(model_path=str(asr_model), port=8081)
+        page._on_llm_action_finished(True, "")
+        page._on_asr_action_finished(True, "")
+        assert ":8080" in page._llm_status.text
+        assert ":8081" in page._asr_status.text
+        assert page._llm_stop_btn.isEnabled()
+        assert page._asr_stop_btn.isEnabled()
+        assert page._wf_cards["pipeline"][1].text() == "就緒"
+        assert page._wf_cards["whisper"][1].text() == "就緒"
+        assert page._wf_cards["subtitle"][1].text() == "就緒"
+    finally:
+        page.close()
+        page.deleteLater()
+        qt_app.processEvents()

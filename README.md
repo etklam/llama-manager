@@ -5,21 +5,22 @@
 > 日常操作步驟、進階設定與完整故障排除，請看 **[使用手冊（USAGE.md）](USAGE.md)**。
 
 - **支援平台**：以 **Windows 10／11 64-bit** 為主線（支援 **Intel iGPU／AMD GPU Vulkan**、NVIDIA CUDA 與純 CPU）；**macOS Apple Silicon** 與 **Ubuntu 24.04** 支援原始碼執行。
-- **快捷操作**：`Ctrl+1` … `Ctrl+5` 切換畫面、`Ctrl+L` 開關執行日誌抽屜、`Ctrl+Shift+T` 切換深色／淺色主題。頂部狀態列會固定顯示目前模型伺服器狀態與執行進度。
+- **快捷操作**：`Ctrl+1` … `Ctrl+6` 切換畫面、`Ctrl+L` 開關執行日誌抽屜、`Ctrl+Shift+T` 切換深色／淺色主題。頂部狀態列永遠顯示雙模型狀態膠囊（LLM / ASR）與全域任務進度。
 
 ---
 
 ## 功能總覽與支援後端
 
-### 五個工作區
+### 六個工作區（PySide6 Local AI 工作站）
 
-| 畫面 | 用途 |
-| --- | --- |
-| **工作台** | 選擇翻譯後端，一鍵執行「轉錄 → 翻譯」管線，分開追蹤待處理與已完成檔案 |
-| **伺服器設定** | 挑選 `.gguf` 模型、套用場景 preset（翻譯／對話／128K 長上下文）、啟停本地 `llama-server` |
-| **字幕翻譯** | 批次翻譯 `.srt`／`.txt`（支援「標準翻譯」與「全文理解翻譯」兩種模式） |
-| **語音轉錄** | 本機影音 → `.srt`；貼上影片網址以 `yt-dlp` 只抓音訊並產出 `.txt` 逐字稿與 `.srt` |
-| **漫畫 OCR／翻譯（Beta）** | 批量漫畫頁 → Vulkan OCR → 人工校對與 checkpoint → 本地翻譯（實驗功能，須人工核對） |
+| 畫面 | 快捷鍵 | 用途 |
+| --- | --- | --- |
+| **工作站主頁** | `Ctrl+1` | 同時啟停／切換 **本地 LLM（`:8080`）** 與 **本地 ASR（`:8081`）** 伺服器、套用 preset、查看 RAM/CPU 負載與拖放快速啟動 |
+| **管線（轉錄→翻譯）** | `Ctrl+2` | 單一佇列處理本機影音／`.srt`／`.txt`，先轉錄再翻譯，支援單檔狀態追蹤與重試 |
+| **語音轉錄** | `Ctrl+3` | 本機影音或影片網址（`yt-dlp`）→ `.srt` 與 `.txt` 逐字稿 |
+| **字幕翻譯** | `Ctrl+4` | 批次翻譯 `.srt`／`.txt`（標準翻譯／全文理解翻譯） |
+| **漫畫翻譯（Beta）** | `Ctrl+5` | 批量漫畫頁 → Vulkan OCR → 可縮放預覽與人工校正 → 本地翻譯 |
+| **引擎與設定** | `Ctrl+6` | 外部工具檢查、LLM／DFlash／遠端 API 設定檔、ASR 與靜音切段參數、字體縮放／通知偏好與設定精靈 |
 
 ### 轉錄與翻譯後端對照
 
@@ -48,7 +49,7 @@ uv pip install -r requirements.txt
 驗證套件是否就緒：
 
 ```powershell
-.\.venv\Scripts\python.exe -c "import tkinter, tkinterdnd2, psutil, openai, httpx, yt_dlp, yt_dlp_ejs; print('deps OK')"
+.\.venv\Scripts\python.exe -c "import PySide6, psutil, openai, httpx, yt_dlp, yt_dlp_ejs; print('deps OK')"
 ```
 
 <details>
@@ -62,7 +63,7 @@ uv pip install -r requirements.txt
   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
   ```
 
-- **macOS／Linux**：同樣可用 `uv` 流程；若用系統 Python，Ubuntu 需安裝 `python3-tk`，macOS 需使用含 Tcl/Tk 的 Python（如 Homebrew Python）。之後在介面中填入 `llama-server`、`whisper-cli`、`ffmpeg` 與 `ffprobe` 路徑即可（FFmpeg 留空時會自動找系統 PATH）。
+- **macOS／Linux**：同樣可用 `uv` 流程透過 `PySide6-Essentials` 原生執行（Ubuntu 24.04 若缺少系統庫可安裝 `libegl1 libxkbcommon0 libxcb-cursor0 libfontconfig1`）。之後在「引擎與設定」填入 `llama-server`、`whisper-cli`、`ffmpeg` 與 `ffprobe` 路徑即可。
 
 </details>
 
@@ -237,11 +238,13 @@ python packaging/build.py --zip        # 打包當前 OS 的 PyInstaller onedir 
 
 主要架構模組：
 
-- `app_shell.py` / `ui_kit.py` / `ui_helpers.py`：五工作區框架、共用元件與統一 `log_bus` / `run_bus`
-- `whisper_transcription.py` / `transcription_runner.py` / `whisper_policy.py`：轉錄生命週期、分段策略與 FFmpeg 整合
+- `ui_qt/` / `ui_tokens.py` / `ui_helpers.py`：PySide6 六工作區框架、OKLCH 主題引擎、共用元件與統一 `log_bus` / `run_bus`
+- `server_service.py` / `server_controller.py`：雙模型伺服器（LLM + 本地 ASR）管理、用途 preset 與系統資源遙測
+- `translation_runner.py` / `pipeline_runner.py` / `transcription_runner.py`：與 GUI 解耦的執行引擎與 `RunSnapshot` / `CommitGate`
+- `whisper_transcription.py` / `whisper_policy.py`：轉錄生命週期、分段策略與 FFmpeg 整合
 - `asr_target.py` / `qwen3_asr_adapter.py`：Qwen3-ASR / OpenAI 相容端點設定、探測與靜音分段整合
 - `llm_target.py` / `translation/`：本地／遠端 API 後端解析、單一重試政策（`transport.py`）與 Story Context 翻譯
-- `tool_manager.py` / `setup_wizard.py` / `server_controller.py`：外部工具路徑檢查、首次設定精靈與伺服器程序管理
+- `tool_manager.py`：外部工具路徑檢查與版本探測
 
 ---
 
