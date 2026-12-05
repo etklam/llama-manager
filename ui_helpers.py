@@ -1,5 +1,6 @@
 import queue
 import re
+import threading
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Callable, Optional, Sequence
@@ -174,25 +175,30 @@ class _RunBus:
     def __init__(self):
         self._subscribers = []
         self._states: dict = {}
+        self._lock = threading.RLock()
 
     def subscribe(self, fn: Callable[[RunState], None]):
-        self._subscribers.append(fn)
+        with self._lock:
+            self._subscribers.append(fn)
 
         def _unsub():
-            try:
-                self._subscribers.remove(fn)
-            except ValueError:
-                pass
+            with self._lock:
+                try:
+                    self._subscribers.remove(fn)
+                except ValueError:
+                    pass
 
         return _unsub
 
     def states(self):
         """Current state per channel; the shell reads this when it is built."""
-        return dict(self._states)
+        with self._lock:
+            return dict(self._states)
 
     def active(self):
         """Every channel currently doing work, in emission order."""
-        return [state for state in self._states.values() if state.active]
+        with self._lock:
+            return [state for state in self._states.values() if state.active]
 
     def begin(self, channel: str, label: str, detail: str = ""):
         self._emit(RunState(channel, label, "busy", detail, None))
@@ -209,11 +215,16 @@ class _RunBus:
         self._emit(RunState(channel, "", "idle", "", None))
 
     def _emit(self, state: RunState):
-        if state.state == "idle":
-            self._states.pop(state.channel, None)
-        else:
-            self._states[state.channel] = state
-        for fn in list(self._subscribers):
+        # begin() adds a channel and clear() removes one. A worker emitting
+        # while the shell calls active() used to raise "dictionary changed size
+        # during iteration" out of the translation progress callback.
+        with self._lock:
+            if state.state == "idle":
+                self._states.pop(state.channel, None)
+            else:
+                self._states[state.channel] = state
+            subscribers = list(self._subscribers)
+        for fn in subscribers:
             fn(state)
 
 

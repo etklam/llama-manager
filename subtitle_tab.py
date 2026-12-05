@@ -8,14 +8,14 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional
+from typing import Optional
 
 from utils.atomic_io import CommitGate, atomic_write_text
 from utils.srt_parser import parse_srt_from_file, generate_srt_from_list, output_path_for
 from translation.local_llm_translator import LocalLLMTranslator
 from translation.translator_factory import create_translator
 from translation.opencode_session import OpenCodeFileTranslator
-from translation.transport import FatalProviderError
+from translation.transport import FatalProviderError, ProviderUnavailableError
 from translation.preflight import plan_for_target
 
 from constants import SUPPORTED_SUBTITLE, TARGET_LANGUAGES, SOURCE_LANGUAGES
@@ -31,6 +31,7 @@ from config_helpers import (
     CONTEXT_MODE_LABELS,
     build_translation_config,
     context_mode_from_label,
+    set_config_values,
 )
 from llm_target import (
     MODE_LOCAL, MODE_REMOTE, MODE_OPENCODE,
@@ -104,7 +105,15 @@ class SubtitleTranslationTab(LogMixin, ttk.Frame):
 
     def on_surface_shown(self):
         """Shell hook, replacing the notebook's tab-changed routing."""
+        self._sync_context_mode_from_config()
         self.refresh_model()
+
+    def _sync_context_mode_from_config(self):
+        if not self._config_manager or not hasattr(self, '_context_mode_var'):
+            return
+        saved = self._config_manager.get('ui.context_mode', 'none')
+        self._context_mode_var.set(
+            CONTEXT_MODE_LABELS.get(saved, CONTEXT_MODE_LABELS['none']))
 
     def _current_target(self):
         """The LLM endpoint this tab's next run uses, from the shared resolver."""
@@ -235,7 +244,7 @@ class SubtitleTranslationTab(LogMixin, ttk.Frame):
             grid.add("來源語言"), textvariable=self._source_var, state="readonly")
         self._source_combo.pack(fill="x")
 
-        last_target = self._config_manager.get("ui.last_target_lang", "zh-cn") if self._config_manager else "zh-cn"
+        last_target = self._config_manager.get("ui.last_target_lang", "zh-tw") if self._config_manager else "zh-tw"
         self._target_var = tk.StringVar(value=last_target)
         self._target_combo = ttk.Combobox(
             grid.add("目標語言", column=1), textvariable=self._target_var,
@@ -381,8 +390,12 @@ class SubtitleTranslationTab(LogMixin, ttk.Frame):
         active = active_profile(self._config_manager)
         if active is not None:
             self._llm_profile_var.set(active.get('name', ''))
-        elif names:
-            self._llm_profile_combo.current(0)
+        elif profiles:
+            # Show and select the first profile together. Selecting it in the
+            # combobox without persisting active_profile_id makes the UI claim
+            # a backend that resolve_llm_target() never reads.
+            set_active_profile(self._config_manager, profiles[0].get('id', ''))
+            self._llm_profile_var.set(profiles[0].get('name', ''))
         else:
             self._llm_profile_var.set('')
         opencode = current_mode(self._config_manager) == MODE_OPENCODE
@@ -522,18 +535,21 @@ class SubtitleTranslationTab(LogMixin, ttk.Frame):
                       "準備中…")
 
         if self._config_manager:
-            self._config_manager.set("ui.batch_size", config['batch_size'])
-            self._config_manager.set("ui.temperature", config['temperature'])
-            self._config_manager.set("ui.max_tokens", config['max_tokens'])
+            updates = {
+                "ui.batch_size": config['batch_size'],
+                "ui.temperature": config['temperature'],
+                "ui.max_tokens": config['max_tokens'],
+                "ui.single_step": config['single_step'],
+                "ui.context_mode": config['context_mode'],
+            }
             # Persist what the user asked for, not the value the clamp settles
             # on: the clamp reflects the server that happens to be running now,
             # and saving it would silently ratchet the slider down after one run
             # against a single-slot server. Remote runs use the profile's
             # workers, so the slider is not saved from that path at all.
             if target.mode == MODE_LOCAL:
-                self._config_manager.set("ui.max_workers", requested_workers)
-            self._config_manager.set("ui.single_step", config['single_step'])
-            self._config_manager.set("ui.context_mode", config['context_mode'])
+                updates["ui.max_workers"] = requested_workers
+            set_config_values(self._config_manager, updates)
 
         thread = threading.Thread(
             target=self._preflight_and_translate, args=(snapshot,), daemon=True)
@@ -649,8 +665,13 @@ class SubtitleTranslationTab(LogMixin, ttk.Frame):
                     break
                 self._failed_files += 1
                 self._log("ERROR", f"Failed: {Path(filepath).name} - {e}")
-                if isinstance(translator, OpenCodeFileTranslator) and isinstance(e, FatalProviderError):
-                    self._log('ERROR', 'OpenCode 拒絕任務；餘下檔案未執行，請先檢查模型及登入。')
+                if isinstance(e, (FatalProviderError, ProviderUnavailableError)):
+                    # Retrying the same provider failure for every remaining
+                    # file only repeats the same wait/backoff. One clear abort
+                    # is more useful than N identical failures.
+                    self._log(
+                        'ERROR',
+                        f'Provider failure; {total - i - 1} remaining file(s) not started.')
                     break
 
             # Snap the bar to the whole-file boundary once the file finishes;

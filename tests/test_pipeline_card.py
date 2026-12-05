@@ -12,7 +12,12 @@ def _make_card():
     card = object.__new__(PipelineCard)
     card._on_log = Mock()
     card._on_debug_log = Mock()
-    card._pipe_status_label = Mock()
+    card._pipe_status = Mock()
+    card._pending_count = Mock()
+    card._completed_count = Mock()
+    card._pipe_files = []
+    card._completed_files = []
+    card._completed_listbox = Mock()
 
     toplevel = Mock()
     toplevel.after = lambda delay, fn: fn()
@@ -26,8 +31,8 @@ def test_failed_pipeline_is_not_reported_as_all_done():
     card._pipe_stop_btn = Mock()
     card._pipeline_runner = Mock(failed_files=1, startup_error=None)
     card._update_pipeline_done(False)
-    card._pipe_status_label.config.assert_called_with(
-        text='1 file(s) failed — see log', foreground='red')
+    card._pipe_status.set.assert_called_with(
+        "error", "1 個檔案失敗 — 詳見日誌")
 
 
 def test_startup_error_remains_visible_instead_of_stopped():
@@ -36,8 +41,8 @@ def test_startup_error_remains_visible_instead_of_stopped():
     card._pipe_stop_btn = Mock()
     card._pipeline_runner = Mock(startup_error='HTTP 401', failed_files=0)
     card._update_pipeline_done(False)
-    card._pipe_status_label.config.assert_called_with(
-        text='Cannot start: HTTP 401', foreground='red')
+    card._pipe_status.set.assert_called_with(
+        "error", "無法啟動：HTTP 401")
 
 
 def test_pipeline_step_emits_once_on_pipeline_log_callback():
@@ -55,8 +60,8 @@ def test_pipeline_error_updates_status_in_red_without_duplicate_log():
 
     card._pipeline_step("Error: llama-server not reachable")
 
-    card._pipe_status_label.config.assert_called_once_with(
-        text="Error: llama-server not reachable", foreground="red")
+    card._pipe_status.set.assert_called_once_with(
+        "error", "Error: llama-server not reachable")
     card._on_log.assert_called_once()
     card._on_debug_log.assert_not_called()
 
@@ -108,8 +113,6 @@ def test_completed_file_moves_out_of_pending():
     card = _make_card()
     card._file_listbox_widget = Mock()
     card._file_listbox_widget.remove.return_value = True
-    card._completed_files = []
-    card._completed_listbox = Mock()
 
     card._move_pipeline_file_to_completed("D:/media/a.mp4")
 
@@ -122,7 +125,6 @@ def test_clear_pipeline_files_clears_pending_and_completed():
     card = _make_card()
     card._file_listbox_widget = Mock()
     card._completed_files = ["D:/media/a.mp4"]
-    card._completed_listbox = Mock()
 
     card._clear_pipeline_files()
 
@@ -164,4 +166,4 @@ class TestStartGate:
         with patch('pipeline_card.messagebox.showwarning') as warn:
             PipelineCard._start_pipeline(card)
         # The gate passed; the run stopped only at the empty file list.
-        assert warn.call_args[0][1] == "Select files first!"
+        assert warn.call_args[0][1] == "請先選擇要處理的檔案。"

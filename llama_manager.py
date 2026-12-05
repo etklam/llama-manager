@@ -13,6 +13,7 @@ Previously this file also owned a notebook, a quick-start card duplicating the
 Server tab, and a floating debug-log window. The shell replaced all three.
 """
 
+import time
 import tkinter as tk
 from tkinter import messagebox
 from pathlib import Path
@@ -60,7 +61,8 @@ class LlamaManager(LogMixin):
             str(config_path),
             legacy_paths=[legacy_config],
         )
-        self.config_manager.load()
+        self.config_manager.load_recovering()
+        self._config_load_error = self.config_manager.last_load_error
         self.tools = ToolManager(self.config_manager, self.data_dir)
 
         # Theme before any widget exists: ttk styles have to be registered
@@ -84,6 +86,10 @@ class LlamaManager(LogMixin):
             media=FfmpegMediaAdapter(ffmpeg_path=ffmpeg, ffprobe_path=ffprobe))
 
         self.create_ui()
+        if self._config_load_error:
+            self.log(
+                "WARNING",
+                f"設定檔無法載入，已備份損壞檔案並改用預設值：{self._config_load_error}")
         self.scan_models()
 
         # ServerTab reaches back for scan_models via the toplevel.
@@ -97,12 +103,22 @@ class LlamaManager(LogMixin):
         """Resolve configured paths against the writable user data directory."""
         cm = self.config_manager
         defaults = default_tool_paths(self.data_dir)
-        base = Path(cm.get("paths.base_dir", "") or defaults["base_dir"])
-        runtime = Path(cm.get("paths.runtime_dir", "") or defaults["runtime_dir"])
-        model_dir = Path(cm.get("paths.model_dir", "") or defaults["model_dir"])
+
+        def path_setting(key, fallback):
+            value = cm.get(key, "")
+            if not value:
+                return Path(fallback)
+            try:
+                return Path(value).expanduser()
+            except (TypeError, ValueError):
+                return Path(fallback)
+
+        base = path_setting("paths.base_dir", defaults["base_dir"])
+        runtime = path_setting("paths.runtime_dir", defaults["runtime_dir"])
+        model_dir = path_setting("paths.model_dir", defaults["model_dir"])
         server_exe = self.tools.resolve("llama-server")
-        whisper_model_dir = Path(
-            cm.get("whisper.model_dir", "") or defaults["whisper_model_dir"])
+        whisper_model_dir = path_setting(
+            "whisper.model_dir", defaults["whisper_model_dir"])
 
         self.base_dir = base
         self.runtime_dir = runtime
@@ -112,15 +128,60 @@ class LlamaManager(LogMixin):
 
     # ------------------------------------------------------------ lifecycle
     def _request_close(self):
-        # Keep Tk dispatch alive until the manga worker releases its lease and
-        # finishes restoring the previously owned server after cancellation.
+        # Cancel every surface once, then keep Tk dispatch alive long enough
+        # for subprocess cleanup (manga may still be restoring its server).
         self.manga_tab._closing = True
+        if not getattr(self, '_close_cancel_issued', False):
+            self._close_cancel_issued = True
+            try:
+                self.subtitle_tab._stop_translation()
+            except Exception:
+                pass
+            try:
+                self.whisper_tab._stop_transcription()
+            except Exception:
+                pass
+            try:
+                runner = self.pipeline_card._pipeline_runner
+                if runner is not None:
+                    runner.stop()
+            except Exception:
+                pass
+
         if self.manga_tab.active:
             self.manga_tab.cancel()
             self.root.after(100, self._request_close)
             return
+
+        # Give the cancellation paths a bounded chance to terminate their
+        # ffmpeg/whisper/OpenCode children. Without pumping Tk, the daemon
+        # workers would be killed at process exit and could leave children
+        # behind.
+        deadline = time.monotonic() + 3.0
+        while self._other_workers_active() and time.monotonic() < deadline:
+            try:
+                self.root.update()
+            except tk.TclError:
+                break
+            time.sleep(0.05)
+
+        try:
+            # A translation worker may still hold a lease; shutdown must not
+            # leave the managed server running after the window closes.
+            self.server.force_stop()
+        except Exception as error:
+            self.log("WARNING", f"關閉時無法停止 llama-server：{error}")
+
         self.shell.drawer.close_detached()
         self.root.destroy()
+
+    def _other_workers_active(self) -> bool:
+        pipeline = getattr(self.pipeline_card, '_pipeline_runner', None)
+        return bool(
+            getattr(self.subtitle_tab, '_translating', False)
+            or getattr(self.whisper_tab, '_busy', False)
+            or (pipeline is not None and pipeline.running)
+        )
 
     def scan_models(self):
         if not self.model_dir.exists():

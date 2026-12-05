@@ -507,7 +507,14 @@ class WhisperTab(LogMixin, ttk.Frame):
             # Capture all Tk variables on the UI thread. Worker requests only
             # replace the downloaded source, even if settings change mid-run.
             template = self._build_request("download.wav")
-            if not template.cli_path.is_file() or not template.model_path.is_file():
+            # A bare command name is resolved through PATH by Popen, the same
+            # way the local-file path allows it. Only explicit paths need to
+            # exist before the worker starts.
+            cli_missing = (
+                template.cli_path.parent != Path(".")
+                and not template.cli_path.is_file()
+            )
+            if cli_missing or not template.model_path.is_file():
                 raise ValueError("找不到 whisper-cli 或轉錄模型，請檢查設定路徑。")
             output_dir = Path(directory).expanduser().resolve()
             output_dir.mkdir(parents=True, exist_ok=True)
@@ -556,8 +563,8 @@ class WhisperTab(LogMixin, ttk.Frame):
 
         return TranscriptionRequest(
             source=Path(filepath),
-            cli_path=Path(self._cli_var.get().strip()),
-            model_path=Path(model_path),
+            cli_path=Path(self._cli_var.get().strip()).expanduser(),
+            model_path=Path(model_path).expanduser(),
             language=language,
             threads=threads,
             chunk_long_audio=bool(self._chunk_var.get()),

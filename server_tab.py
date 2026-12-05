@@ -13,6 +13,7 @@ from pathlib import Path
 
 import psutil
 
+from config_helpers import set_config_values
 from ui_helpers import CHANNEL_SERVER, LogMixin
 from ui_kit import (
     ActionBar, Disclosure, FieldGrid, Readout, ScrollArea, Section, StatusLine,
@@ -519,16 +520,15 @@ class ServerTab(LogMixin, ttk.Frame):
         self.cache_type_k_var.set(values["cache_type_k"])
         self.cache_type_v_var.set(values["cache_type_v"])
 
-        for key, value in values.items():
-            self._config.set(f"server.{key}", value)
-
+        updates = {f"server.{key}": value for key, value in values.items()}
         # Bind the translation worker count to the slot count this preset asks
         # for. The two settings live in different tabs and used to drift: the
         # default of 3 workers against a 1-slot server queues two of every three
         # requests, which reads as parallel in the log and is serial in fact.
         # A preset is a statement about how the server will be run, so it is the
         # right place to bring the client's side of that pairing along.
-        self._config.set("ui.max_workers", values["parallel"])
+        updates["ui.max_workers"] = values["parallel"]
+        set_config_values(self._config, updates)
 
         self.log(
             "INFO",
@@ -554,20 +554,20 @@ class ServerTab(LogMixin, ttk.Frame):
         # given non-numeric text; catch once here instead of crashing the
         # Tk callback with no feedback.
         try:
-            self._config.set("server.port", self.port_var.get())
-            self._config.set("server.gpu_layers", self.gpu_layers_var.get())
-            self._config.set("server.context_size", self.context_var.get())
-            self._config.set("server.batch_size", self.batch_var.get())
-            self._config.set("server.parallel", self.parallel_var.get())
-            self._config.set("server.flash_attn", self.flash_attn_var.get())
-            self._config.set("server.cache_type_k", self.cache_type_k_var.get())
-            self._config.set("server.cache_type_v", self.cache_type_v_var.get())
-            self._config.set("server.dflash_enabled", self.dflash_enabled_var.get())
-            self._config.set(
-                "server.dflash_model_path", self.dflash_model_path_var.get()
-            )
-            self._config.set("server.dflash_n_max", self.dflash_n_max_var.get())
-            self._config.set("server.mmproj_path", self.mmproj_path_var.get())
+            set_config_values(self._config, {
+                "server.port": self.port_var.get(),
+                "server.gpu_layers": self.gpu_layers_var.get(),
+                "server.context_size": self.context_var.get(),
+                "server.batch_size": self.batch_var.get(),
+                "server.parallel": self.parallel_var.get(),
+                "server.flash_attn": self.flash_attn_var.get(),
+                "server.cache_type_k": self.cache_type_k_var.get(),
+                "server.cache_type_v": self.cache_type_v_var.get(),
+                "server.dflash_enabled": self.dflash_enabled_var.get(),
+                "server.dflash_model_path": self.dflash_model_path_var.get(),
+                "server.dflash_n_max": self.dflash_n_max_var.get(),
+                "server.mmproj_path": self.mmproj_path_var.get(),
+            })
         except tk.TclError as e:
             messagebox.showerror("錯誤", f"參數輸入無效，請檢查數字欄位：{e}")
             return
@@ -657,8 +657,21 @@ class ServerTab(LogMixin, ttk.Frame):
             messagebox.showerror("Error", f"Start failed:\n{e}")
             return False
 
+    def _reset_server_ui(self):
+        """Return controls and header to the stopped state."""
+        self._active_model_name = None
+        self.start_button.config(state="normal", text="啟動伺服器")
+        self.stop_button.config(state="disabled")
+        self.status_label.set("idle", "未運行")
+        self.stop_resource_monitor()
+        if self._on_server_state_changed:
+            self._on_server_state_changed(False, None, None)
+
     def _do_stop_server(self):
         if not self._server.running:
+            # The process may have exited on its own; reset the stale UI even
+            # though there is nothing left to terminate.
+            self._reset_server_ui()
             return True
         try:
             self._server.stop()
@@ -666,16 +679,15 @@ class ServerTab(LogMixin, ttk.Frame):
             messagebox.showerror("Error", f"Stop failed: {e}")
             return False
 
-        self._active_model_name = None
-        self.start_button.config(state="normal", text="啟動伺服器")
-        self.stop_button.config(state="disabled")
-        self.status_label.set("idle", "未運行")
-        self.stop_resource_monitor()
-
-        # Notify parent about state change
-        if self._on_server_state_changed:
-            self._on_server_state_changed(False, None, None)
+        self._reset_server_ui()
         return True
+
+    def _on_server_exited(self):
+        """The monitor detected a server process that died without a command."""
+        if self._active_model_name is None:
+            return
+        self.log("ERROR", "llama-server 已意外結束；已重設伺服器狀態。")
+        self._reset_server_ui()
 
     def release_memory(self):
         try:
@@ -710,7 +722,7 @@ class ServerTab(LogMixin, ttk.Frame):
                 self.log("SUCCESS", f"\u5167\u5B58\u91CB\u653E\u5B8C\u6210\uFF01\u7D42\u6B62\u4E86 {killed_count} \u500B\u9032\u7A0B")
                 self.log("INFO", f"\u53EF\u7528 RAM: {ram_available_gb:.1f}GB / {ram_total_gb:.1f}GB")
             else:
-                self.log("INFO", f"\u6C92\u6709\u767C\u73FE\u9700\u8981\u6E05\u7406\u7684\u9032\u7A0B")
+                self.log("INFO", "\u6C92\u6709\u767C\u73FE\u9700\u8981\u6E05\u7406\u7684\u9032\u7A0B")
                 self.log("INFO", f"\u7576\u524D\u53EF\u7528 RAM: {ram_available_gb:.1f}GB / {ram_total_gb:.1f}GB")
         except Exception as e:
             self.log("ERROR", f"\u91CB\u653E\u5167\u5B58\u5931\u6557: {str(e)}")
@@ -748,6 +760,11 @@ class ServerTab(LogMixin, ttk.Frame):
             generation = self._monitor_generation
         while (self._monitor_running
                and generation == self._monitor_generation):
+            if self._active_model_name and not self._server.running:
+                # The process died outside _do_stop_server(). Let the UI
+                # thread reset the header and controls.
+                self.winfo_toplevel().after(0, self._on_server_exited)
+                return
             try:
                 ram = psutil.virtual_memory()
                 values = {

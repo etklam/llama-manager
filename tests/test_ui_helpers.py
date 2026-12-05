@@ -1,5 +1,6 @@
 """Tests for ui_helpers module: populate_language_combo, extract_combo_code, LogMixin."""
 import queue
+import threading
 import tkinter as tk
 from tkinter import ttk
 from unittest.mock import MagicMock, patch
@@ -10,6 +11,7 @@ from ui_helpers import (
     LOG_POLL_MS,
     LOG_DRAIN_MAX,
     LogBuffer,
+    _RunBus,
     populate_language_combo,
     extract_combo_code,
     LogMixin,
@@ -143,6 +145,40 @@ class TestExtractComboCode:
         # split on first " - " only
         result = extract_combo_code("en - English - US")
         assert result == "en"
+
+
+class TestRunBusConcurrency:
+    def test_active_snapshot_survives_concurrent_begin_and_clear(self):
+        bus = _RunBus()
+        errors = []
+        stop = threading.Event()
+
+        def writer():
+            i = 0
+            while not stop.is_set():
+                bus.begin(f'c{i % 20}', 'x')
+                bus.clear(f'c{i % 20}')
+                i += 1
+
+        def reader():
+            for _ in range(5000):
+                try:
+                    bus.active()
+                except Exception as error:  # pragma: no cover - regression
+                    errors.append(error)
+                    return
+
+        readers = [threading.Thread(target=reader) for _ in range(2)]
+        writers = [threading.Thread(target=writer) for _ in range(2)]
+        for thread in readers + writers:
+            thread.start()
+        for thread in readers:
+            thread.join()
+        stop.set()
+        for thread in writers:
+            thread.join()
+
+        assert errors == []
 
 
 # ---------------------------------------------------------------------------

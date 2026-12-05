@@ -161,7 +161,7 @@ class ServerController:
         if device:
             cmd += ["--device", device]
         cmd += list(extra_args)
-        self.start_command(cmd, port)
+        self.start_command(cmd, port, host=host)
 
     def _validate_executable(self) -> None:
         """Fail before touching the port when a configured binary is absent.
@@ -196,12 +196,23 @@ class ServerController:
             raise ServerBusyError(f"Local server busy: {self._lease_name}")
 
     @owned_operation
-    def start_command(self, cmd, port, isolated=False):
+    def start_command(self, cmd, port, isolated=False, host=None):
         if self._process is not None or self._running:
             raise RuntimeError("Server is already running")
         # Never attach to an external listener, even if it speaks our API.
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", port))
+        # Bind the configured interface so a listener on another address is
+        # still detected. A wildcard host is probed through loopback.
+        probe_host = host or "127.0.0.1"
+        if probe_host in ("0.0.0.0", "::"):
+            probe_host = "127.0.0.1"
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            if os.name != "nt":
+                # POSIX needs SO_REUSEADDR to avoid a false EADDRINUSE from
+                # TIME_WAIT connections when the same port is restarted. On
+                # Windows the option can make bind() succeed over a live
+                # listener, which would defeat the check.
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            probe.bind((probe_host, port))
         self.logs = deque(maxlen=4000)
         self._isolated_logs = isolated
         self.last_command = (tuple(cmd), port, isolated)
@@ -244,9 +255,8 @@ class ServerController:
         # Give the thread a moment to start
         time.sleep(0.01)
 
-    @owned_operation
-    def stop(self) -> None:
-        """Stop only our tracked process; retain ownership on failure."""
+    def _stop_process_locked(self) -> None:
+        """Terminate the tracked process. Caller holds ``_state_lock``."""
         process = self._process
         if process is None:
             return
@@ -274,6 +284,24 @@ class ServerController:
             self._running = False
             self._port = None
             self._process = None
+
+    @owned_operation
+    def stop(self) -> None:
+        """Stop only our tracked process; retain ownership on failure."""
+        self._stop_process_locked()
+
+    def force_stop(self) -> None:
+        """Stop regardless of an active lease.
+
+        Application shutdown cannot wait for a translation worker to release
+        its lease; leaving llama-server alive after the window closes is worse
+        than interrupting an in-flight request. This is intentionally not an
+        ``owned_operation``: it clears the lease first, then stops under the
+        same state lock.
+        """
+        with self._state_lock:
+            self._lease_owner = self._lease_name = None
+            self._stop_process_locked()
 
     @property
     def running(self) -> bool:

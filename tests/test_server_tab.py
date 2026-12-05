@@ -290,7 +290,7 @@ class TestAutomaticModelSwitch:
         assert server.start_kwargs["dflash_device"] == "Vulkan0"
         assert server.start_kwargs["mmproj_path"] == ""
         tab.start_button.config.assert_called_with(
-            state="normal", text="\U0001F504 切換模型"
+            state="normal", text="切換模型"
         )
         tab._on_server_state_changed.assert_any_call(False, None, None)
         tab._on_server_state_changed.assert_any_call(
@@ -323,7 +323,7 @@ class TestAutomaticModelSwitch:
 
         assert tab._active_model_name is None
         tab.start_button.config.assert_called_with(
-            state="normal", text="▶️ 啟動服務器"
+            state="normal", text="啟動伺服器"
         )
         tab.stop_button.config.assert_called_with(state="disabled")
 

@@ -73,6 +73,15 @@ def manga(shell):
     return instance
 
 
+def test_destroying_the_shell_unsubscribes_from_run_bus(shell, buses):
+    runs, _logs = buses
+    before = len(runs._subscribers)
+
+    shell.destroy()
+
+    assert len(runs._subscribers) == before - 1
+
+
 @pytest.mark.parametrize("terminal", ["completed", "aborted"])
 def test_other_job_finishing_keeps_active_job_in_header(shell, buses, terminal):
     runs, _logs = buses

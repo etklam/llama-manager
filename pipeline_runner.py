@@ -14,7 +14,7 @@ from transcription_runner import TranscriptionPresenter, TranscriptionRunner
 from translation.local_llm_translator import LocalLLMTranslator
 from translation.translator_factory import create_translator
 from translation.opencode_session import OpenCodeFileTranslator
-from translation.transport import FatalProviderError
+from translation.transport import FatalProviderError, ProviderUnavailableError
 from translation.preflight import PreflightPlan, plan_for_target, run_preflight
 from utils.atomic_io import CommitGate, atomic_write_text
 from utils.srt_parser import parse_srt_from_file, generate_srt_from_list, output_path_for
@@ -236,7 +236,7 @@ class PipelineRunner:
                             filepath, target_lang, replace_original
                         ):
                             self._on_file_completed(filepath)
-                    else:
+                    elif ext in SUPPORTED_MEDIA:
                         self._on_progress(
                             f"[{i+1}/{len(files)}] Whisper: {Path(filepath).name}"
                         )
@@ -255,14 +255,18 @@ class PipelineRunner:
                             break
                         else:
                             self.failed_files += 1
+                    else:
+                        raise RuntimeError(
+                            f"unsupported file type: {ext or '(none)'}")
                 except Exception as e:
                     if self._stop_requested:
                         break
                     self.failed_files += 1
                     self._on_progress(f"Error: {Path(filepath).name} - {e}")
                     self._on_log(f"Error: {Path(filepath).name} - {e}")
-                    if target.mode == 'opencode' and isinstance(e, FatalProviderError):
-                        self._on_log('OpenCode 拒絕任務；餘下檔案未執行，請先檢查模型及登入。')
+                    if isinstance(e, (FatalProviderError, ProviderUnavailableError)):
+                        self._on_log(
+                            'Provider failure; remaining files were not started.')
                         break
         except Exception as error:
             self.startup_error = f"{type(error).__name__}: {error}"

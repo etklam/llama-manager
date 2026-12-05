@@ -574,8 +574,19 @@ class AppShell(ttk.Frame):
         self.drawer = LogDrawer(self, channels)
         self.drawer.grid(row=2, column=0, columnspan=2, sticky="ew")
 
-        run_bus.subscribe(self._on_run_state)
+        self._unsubscribe_run_state = run_bus.subscribe(self._on_run_state)
+        self.bind("<Destroy>", self._on_shell_destroy, add="+")
         self._bind_keys()
+
+    def _on_shell_destroy(self, event) -> None:
+        # A process-global run_bus otherwise keeps a reference to this shell
+        # after its widgets are gone; the next worker progress event would call
+        # set_run() on a destroyed Tk command.
+        if event.widget is self:
+            try:
+                self._unsubscribe_run_state()
+            except Exception:
+                pass
 
     # ------------------------------------------------------------ surfaces
     def register(self, key: str, widget: tk.Misc, label: str,

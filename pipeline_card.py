@@ -150,7 +150,7 @@ class PipelineCard(ttk.Frame):
         lang_combo.pack(fill="x")
         populate_language_combo(lang_combo, WHISPER_LANGUAGES, saved_lang)
 
-        saved_target = self._config.get("pipeline.target_lang", "zh-cn")
+        saved_target = self._config.get("pipeline.target_lang", "zh-tw")
         self._pipe_target_var = tk.StringVar(value=saved_target)
         target_combo = ttk.Combobox(grid.add("目標語言"),
                                     textvariable=self._pipe_target_var,
@@ -201,6 +201,9 @@ class PipelineCard(ttk.Frame):
             self._pipe_wmodel_var.set(last)
         elif names:
             self._pipe_wmodel_combo.current(0)
+        saved_context = self._config.get("ui.context_mode", "none")
+        self._pipe_context_mode_var.set(
+            CONTEXT_MODE_LABELS.get(saved_context, CONTEXT_MODE_LABELS['none']))
         self._refresh_llm_label()
 
     def _refresh_llm_label(self):

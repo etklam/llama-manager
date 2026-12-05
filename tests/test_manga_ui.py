@@ -10,6 +10,7 @@ import pytest
 from config_manager import ConfigManager, DEFAULT_CONFIG
 from manga_tab import MangaTab
 from manga.runner import RunSnapshot
+from ui_theme import apply_theme
 
 
 @pytest.fixture(scope="module")
@@ -19,6 +20,7 @@ def tk_root():
     except tk.TclError as exc:
         pytest.skip(f"Tk display/runtime unavailable: {exc}")
     root.withdraw()
+    apply_theme(root)
     yield root
     root.destroy()
 
@@ -57,6 +59,8 @@ def test_start_builds_immutable_snapshot_and_worker_does_not_read_tk_variables(t
     tab.vars["output"].set(str(tmp_path / "out"))
     tab.vars["executable"].set(str(tmp_path / "llama-server"))
     tab.vars["device"].set("Vulkan0")
+    for name in ("ocr.gguf", "mmproj.gguf", "translate.gguf"):
+        (tmp_path / name).write_bytes(b"gguf")
     tab.vars["ocr_model"].set(str(tmp_path / "ocr.gguf"))
     tab.vars["mmproj"].set(str(tmp_path / "mmproj.gguf"))
     tab.vars["translation_model"].set(str(tmp_path / "translate.gguf"))
@@ -102,7 +106,7 @@ def test_cancel_requests_stopping_and_correction_is_blocked_while_active(tab):
     tab.runner, tab.active = runner, True
     tab.cancel()
     runner.cancel.assert_called_once_with()
-    assert "Stopping" in tab.status.get()
+    assert "停止中" in tab.status.get()
     tab.page_location = (Path("unused"), "a" * 24)
     with patch("manga_tab.correct_page") as correct:
         tab.save_correction()
@@ -126,7 +130,7 @@ def test_device_discovery_runs_off_ui_callback_and_queues_combobox_update(tab):
     tab.poll()
     assert tuple(tab.device_combo.cget("values")) == ("Vulkan0", "Vulkan1")
     assert tab.vars["device"].get() == "Vulkan0"
-    assert "unverified" in tab.status.get()
+    assert "未驗證" in tab.status.get()
 
 def test_job_reload_restores_order_profiles_and_mode(tab, tmp_path):
     from dataclasses import asdict
@@ -143,7 +147,7 @@ def test_job_reload_restores_order_profiles_and_mode(tab, tmp_path):
     assert tab.mode.get() == 'retranslate'
     assert tab.vars['mmproj'].get() == 'mmproj'
     assert tab.vars['device'].get() == 'Vulkan1'
-    assert tab.group.get() == '每張獨立'
+    assert tab.group.get() == 'page'
     assert tab.two_step.get()
 
 

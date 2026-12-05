@@ -5,6 +5,7 @@ from unittest.mock import patch
 import pytest
 from tkinterdnd2 import TkinterDnD
 
+from app_shell import LogDrawer
 from llama_manager import LlamaManager
 from ui_helpers import LOG_DRAIN_MAX, log_bus
 
@@ -50,7 +51,10 @@ def test_both_translation_entries_expose_story_context_mode(desktop):
 def test_debug_batches_logs_and_keeps_drawer_polling_on_close(desktop):
     drawer = desktop.shell.drawer
     drawer.clear()
-    desktop.root.after_cancel(drawer._poll_job)
+    # The after id belongs to the drawer widget; root.after_cancel() deletes
+    # the Tcl command but leaves drawer._tclCommands stale, which makes
+    # root.destroy() fail later with "can't delete Tcl command".
+    drawer.after_cancel(drawer._poll_job)
     while not drawer._queue.empty():
         drawer._queue.get_nowait()
     desktop._open_debug_win()
@@ -69,10 +73,11 @@ def test_debug_batches_logs_and_keeps_drawer_polling_on_close(desktop):
 
 
 def test_destroyed_log_widget_unsubscribes(desktop):
-    tab = desktop.whisper_tab
     before = len(log_bus._subscribers)
-    tab.destroy()
-    assert len(log_bus._subscribers) == before - 1
+    drawer = LogDrawer(desktop.root, channels=("app",))
+    assert len(log_bus._subscribers) == before + 1
+    drawer.destroy()
+    assert len(log_bus._subscribers) == before
 
 
 def test_tab_change_routes_by_identity_not_index(desktop):
@@ -88,3 +93,27 @@ def test_tab_change_routes_by_identity_not_index(desktop):
         desktop.notebook.select(desktop.main_tab)
         desktop.root.update_idletasks()
         refresh.assert_not_called()
+
+
+def test_close_cancels_workers_and_stops_the_managed_server():
+    """Window close must not leave llama-server or worker children behind."""
+    from unittest.mock import Mock
+    from llama_manager import LlamaManager
+
+    app = object.__new__(LlamaManager)
+    app.root = Mock()
+    app.shell = Mock()
+    app.server = Mock()
+    app.manga_tab = Mock(active=False)
+    app.subtitle_tab = Mock(_translating=False)
+    app.whisper_tab = Mock(_busy=False)
+    app.main_tab = Mock()
+    app.main_tab.pipeline_card = Mock(_pipeline_runner=None)
+
+    app._request_close()
+
+    app.subtitle_tab._stop_translation.assert_called_once_with()
+    app.whisper_tab._stop_transcription.assert_called_once_with()
+    app.server.force_stop.assert_called_once_with()
+    app.shell.drawer.close_detached.assert_called_once_with()
+    app.root.destroy.assert_called_once_with()

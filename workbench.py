@@ -125,6 +125,9 @@ class WorkbenchSurface(ttk.Frame):
         profiles = list_profiles(self._config)
         self._remote_profile_combo['values'] = [p.get('name', '') for p in profiles]
         active = active_profile(self._config)
+        if active is None and profiles:
+            set_active_profile(self._config, profiles[0].get('id', ''))
+            active = profiles[0]
         self._remote_profile_var.set(active.get('name', '') if active else '')
         self._remote_profile_combo.config(state='readonly' if profiles else 'disabled')
         running = self._get_server_running()

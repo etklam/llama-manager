@@ -15,7 +15,7 @@ from __future__ import annotations
 import sys
 import tkinter as tk
 from tkinter import ttk
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Optional, Sequence, Tuple
 
 from ui_theme import theme
 from ui_tokens import GLYPH, SPACE, SPINNER_FRAMES, SPINNER_INTERVAL_MS, STATIC_BUSY_GLYPH
@@ -58,7 +58,8 @@ class Section(ttk.Frame):
 
     def __init__(self, parent: tk.Misc, title: str, description: str = "",
                  trailing: Optional[Callable[[tk.Misc], tk.Misc]] = None,
-                 padding: Optional[int] = None, flush: bool = False):
+                 padding: Optional[int] = None, flush: bool = False,
+                 description_wraplength: int = 640):
         super().__init__(parent, style="Surface.TFrame" if flush else "Card.TFrame")
         pad = SPACE["roomy"] if padding is None else padding
         self.columnconfigure(0, weight=1)
@@ -74,7 +75,7 @@ class Section(ttk.Frame):
             trailing(header).grid(row=0, column=1, sticky="e")
         if description:
             ttk.Label(header, text=description, style="Muted.TLabel",
-                      wraplength=640, justify="left").grid(
+                      wraplength=description_wraplength, justify="left").grid(
                 row=1, column=0, columnspan=2, sticky="w", pady=(SPACE["hair"], 0))
 
         self.body = ttk.Frame(self, style="Surface.TFrame")
@@ -153,7 +154,7 @@ class FieldGrid(ttk.Frame):
             self.columnconfigure(index * 2 + 1, weight=1)
 
     def add(self, label: str, column: int = 0, hint: str = "",
-            span: int = 1) -> ttk.Frame:
+            span: int = 1, hint_wraplength: int = 420) -> ttk.Frame:
         """Add one row and return the frame the control should be built in."""
         row = self._row
         label_col = column * 2
@@ -172,7 +173,7 @@ class FieldGrid(ttk.Frame):
 
         if hint:
             ttk.Label(self, text=hint, style="Micro.TLabel",
-                      wraplength=420, justify="left").grid(
+                      wraplength=hint_wraplength, justify="left").grid(
                 row=row + 1, column=label_col + 1, sticky="w",
                 pady=(0, self._gap))
             self._row += 1

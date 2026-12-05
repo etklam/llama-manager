@@ -27,6 +27,7 @@ from manga.images import collect
 from manga.runtime import Profile, inspect_runtime
 from manga.runner import MangaRunner, RunSnapshot
 from manga.store import documents, read_json, correct_page, reorder_document, write_json
+from config_helpers import set_config_values
 from ui_helpers import CHANNEL_MANGA, LogMixin, run_bus
 from ui_kit import (
     ActionBar, Disclosure, FieldGrid, Section, SegmentedControl, StatusLine,
@@ -179,8 +180,11 @@ class MangaTab(LogMixin, ttk.Frame):
                          MODE_OPTIONS).pack(anchor="w")
 
         self.group = tk.StringVar(value="document")
-        SegmentedControl(mode_grid.add("分組", hint="「同一文件」會把整批頁面視為一本書。"),
-                         self.group, GROUP_OPTIONS).pack(anchor="w")
+        SegmentedControl(
+            mode_grid.add(
+                "分組", hint="「同一文件」會把整批頁面視為一本書。",
+                hint_wraplength=300),
+            self.group, GROUP_OPTIONS).pack(anchor="w")
 
         self.direction = tk.StringVar(value="rtl")
         SegmentedControl(mode_grid.add("閱讀方向"), self.direction,
@@ -199,8 +203,10 @@ class MangaTab(LogMixin, ttk.Frame):
         parent.columnconfigure(0, weight=1)
         parent.rowconfigure(0, weight=1)
 
-        section = Section(parent, "頁面與校正",
-                          "空行分段；可剪貼調整段落次序，重複對白會保留。")
+        section = Section(
+            parent, "頁面與校正",
+            "空行分段；可剪貼調整段落次序，重複對白會保留。",
+            description_wraplength=360)
         section.grid(row=0, column=0, sticky="nsew")
         section.body.columnconfigure(1, weight=1)
         section.body.rowconfigure(1, weight=1)
@@ -213,20 +219,24 @@ class MangaTab(LogMixin, ttk.Frame):
 
         buttons = ttk.Frame(pages_host, style="Surface.TFrame")
         buttons.grid(row=0, column=0, sticky="ew", pady=(0, SPACE["tight"]))
-        for label, action in (("加入圖片", self.add_files),
-                              ("資料夾", self.add_folder),
-                              ("↑", lambda: self.move(-1)),
-                              ("↓", lambda: self.move(1)),
-                              ("移除", self.remove)):
+        for index, (label, action) in enumerate((
+                ("加入圖片", self.add_files),
+                ("資料夾", self.add_folder),
+                ("↑", lambda: self.move(-1)),
+                ("↓", lambda: self.move(1)),
+                ("移除", self.remove))):
+            # Two rows keep the review pane narrow enough for the app's
+            # minimum window width.
             ttk.Button(buttons, text=label, style="Ghost.TButton",
-                       command=action).pack(side="left",
-                                            padx=(0, SPACE["hair"]))
+                       command=action).grid(
+                row=index // 3, column=index % 3, sticky="w",
+                padx=(0, SPACE["hair"]), pady=(0, SPACE["hair"]))
 
         list_host = ttk.Frame(pages_host, style="Inset.TFrame")
         list_host.grid(row=1, column=0, sticky="nsew")
         list_host.columnconfigure(0, weight=1)
         list_host.rowconfigure(0, weight=1)
-        self.pages = tk.Listbox(list_host, exportselection=False, width=26)
+        self.pages = tk.Listbox(list_host, exportselection=False, width=18)
         theme().register_classic(self.pages, "listbox")
         self.pages.grid(row=0, column=0, sticky="nsew")
         pages_scroll = ttk.Scrollbar(list_host, orient="vertical",
@@ -248,7 +258,7 @@ class MangaTab(LogMixin, ttk.Frame):
         editor_host.grid(row=1, column=1, sticky="nsew")
         editor_host.columnconfigure(0, weight=1)
         editor_host.rowconfigure(0, weight=1)
-        self.editor = tk.Text(editor_host, height=8, width=45, wrap="word")
+        self.editor = tk.Text(editor_host, height=8, width=28, wrap="word")
         theme().register_classic(self.editor, "text")
         self.editor.grid(row=0, column=0, sticky="nsew")
         editor_scroll = ttk.Scrollbar(editor_host, orient="vertical",
@@ -256,12 +266,17 @@ class MangaTab(LogMixin, ttk.Frame):
         editor_scroll.grid(row=0, column=1, sticky="ns")
         self.editor.configure(yscrollcommand=editor_scroll.set)
 
-        edit_bar = ActionBar(editor_host)
+        edit_bar = ttk.Frame(editor_host, style="Surface.TFrame")
         edit_bar.grid(row=1, column=0, columnspan=2, sticky="ew",
                       pady=(SPACE["base"], 0))
-        edit_bar.ghost("儲存校正／順序", self.save_correction)
-        edit_bar.ghost("確認無文字", lambda: self.save_correction(True))
-        edit_bar.ghost("查看 Raw OCR", self.show_raw)
+        for index, (label, command) in enumerate((
+                ("儲存校正", self.save_correction),
+                ("無文字", lambda: self.save_correction(True)),
+                ("Raw OCR", self.show_raw))):
+            ttk.Button(edit_bar, text=label, style="Ghost.TButton",
+                       command=command).grid(
+                row=index // 2, column=index % 2, sticky="w",
+                padx=(0, SPACE["hair"]), pady=(0, SPACE["hair"]))
 
     def _create_controls(self):
         controls = ttk.Frame(self, style="Canvas.TFrame")
@@ -326,7 +341,10 @@ class MangaTab(LogMixin, ttk.Frame):
             if self.runner:
                 self.runner.cancel()
             if self._poll_id:
-                self.after_cancel(self._poll_id)
+                try:
+                    self.after_cancel(self._poll_id)
+                except tk.TclError:
+                    pass
                 self._poll_id = None
 
     def browse(self, key):
@@ -352,17 +370,19 @@ class MangaTab(LogMixin, ttk.Frame):
 
     def add_files(self):
         if not self.active:
-            self.files.extend(collect(
+            found = collect(
                 filedialog.askopenfilenames(
                     filetypes=[('Images', '*.png *.jpg *.jpeg *.webp')]),
-                self.vars['output'].get()))
+                self.vars['output'].get())
+            self.files.extend(f for f in found if f not in self.files)
             self.refresh_pages()
 
     def add_folder(self):
         if not self.active:
             folder = filedialog.askdirectory()
             if folder:
-                self.files.extend(collect([folder], self.vars['output'].get()))
+                found = collect([folder], self.vars['output'].get())
+                self.files.extend(f for f in found if f not in self.files)
                 self.refresh_pages()
 
     def refresh_pages(self):
@@ -485,12 +505,29 @@ class MangaTab(LogMixin, ttk.Frame):
         before reporting beats failing on the first one: a mistyped context
         size and a mistyped temperature are one correction trip, not two.
         """
-        errors = [field.error() for key, field in self._numeric.items()
-                  if field.value() is None]
-        errors = [message for message in errors if message]
+        errors = []
+        values = {}
+        for key, field in self._numeric.items():
+            value = field.value()
+            if value is None:
+                errors.append(field.error())
+            else:
+                values[key] = value
+        if errors:
+            return None, None, [message for message in errors if message]
+
+        for prefix, label in (('ocr', 'OCR'), ('translation', '翻譯')):
+            context = values[f'{prefix}_context']
+            tokens = values[f'{prefix}_tokens']
+            if context < 2048:
+                errors.append(f'{label} context 必須至少 2048')
+            if tokens < 128:
+                errors.append(f'{label} tokens 必須至少 128')
+            elif tokens >= context:
+                errors.append(f'{label} tokens 必須小於 context')
         if errors:
             return None, None, errors
-        values = {key: field.value() for key, field in self._numeric.items()}
+
         ocr = Profile(self.vars['ocr_model'].get(), self.vars['mmproj'].get(),
                       values['ocr_context'], values['ocr_tokens'],
                       values['ocr_temperature'])
@@ -498,6 +535,13 @@ class MangaTab(LogMixin, ttk.Frame):
                               values['translation_context'],
                               values['translation_tokens'],
                               values['translation_temperature'])
+        for label, profile in (('OCR', ocr), ('翻譯', translation)):
+            try:
+                profile.validate()
+            except ValueError as error:
+                errors.append(f'{label} 設定無效：{error}')
+        if errors:
+            return None, None, errors
         return ocr, translation, []
 
     def start(self):
@@ -510,16 +554,25 @@ class MangaTab(LogMixin, ttk.Frame):
             return
         try:
             values = {key: variable.get() for key, variable in self.vars.items()}
+            output = values['output'].strip()
+            if not output:
+                raise ValueError('請選擇輸出目錄。')
+            if not values['executable'].strip():
+                raise ValueError('請選擇 llama-server 執行檔。')
+            output_path = Path(output).expanduser().resolve()
+            output_path.mkdir(parents=True, exist_ok=True)
+            values['output'] = str(output_path)
             self.run_id += 1
             snapshot = RunSnapshot(
-                tuple(self.files), str(Path(values['output']).resolve()),
+                tuple(self.files), str(output_path),
                 values['executable'], values['device'], ocr, translation,
                 mode=self.mode.get(), source=values['source'],
                 locale=values['locale'], direction=self.direction.get(),
                 independent=self._independent, review=self.review.get(),
                 two_step=self.two_step.get(), run_id=self.run_id)
-            for key, value in values.items():
-                self.config.set('manga.' + key, value)
+            set_config_values(
+                self.config,
+                {'manga.' + key: value for key, value in values.items()})
             self.runner = MangaRunner(self.server, snapshot, self.events.put)
             self._set_running(True)
             run_bus.begin(CHANNEL_MANGA, "漫畫 OCR／翻譯", "驗證輸入與 checkpoint…")
@@ -575,25 +628,40 @@ class MangaTab(LogMixin, ttk.Frame):
             messagebox.showerror('無法載入', str(error))
 
     def open_output(self):
-        path = Path(self.vars['output'].get()).resolve()
-        path.mkdir(parents=True, exist_ok=True)
         try:
+            value = self.vars['output'].get().strip()
+            if not value:
+                raise ValueError('輸出目錄尚未設定。')
+            path = Path(value).expanduser().resolve()
+            path.mkdir(parents=True, exist_ok=True)
             open_path(path)
-        except (OSError, RuntimeError) as error:
+        except (OSError, ValueError, RuntimeError) as error:
             self._set_status('無法開啟輸出目錄：' + str(error), state="error",
                              level="ERROR")
 
     # -------------------------------------------------------------- events
     def poll(self):
-        for _ in range(100):
+        try:
+            for _ in range(100):
+                try:
+                    event = self.events.get_nowait()
+                except queue.Empty:
+                    break
+                if event['run_id'] != self.run_id:
+                    continue
+                try:
+                    self._handle_event(event)
+                except Exception as error:
+                    # One malformed report must not stop the timer; the
+                    # surface would otherwise stay active forever.
+                    self._log('ERROR', f'無法處理漫畫事件：{error}')
+                    self._set_status(
+                        f'事件處理失敗：{error}', state="error", level="ERROR")
+        finally:
             try:
-                event = self.events.get_nowait()
-            except queue.Empty:
-                break
-            if event['run_id'] != self.run_id:
-                continue
-            self._handle_event(event)
-        self._poll_id = self.after(80, self.poll)
+                self._poll_id = self.after(80, self.poll)
+            except tk.TclError:
+                self._poll_id = None
 
     def _handle_event(self, event):
         stage = event['stage']

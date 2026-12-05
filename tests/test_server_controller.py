@@ -465,6 +465,22 @@ class TestServerStop:
 
         assert controller.running is False
 
+    def test_force_stop_ignores_another_threads_lease(self):
+        process = Mock()
+        process.wait.return_value = None
+        process.poll.return_value = None
+        controller = ServerController(Path("llama-server.exe"), Mock())
+        controller._process = process
+        controller._running = True
+        controller._lease_owner = -1
+        controller._lease_name = 'translation'
+
+        controller.force_stop()
+
+        process.terminate.assert_called_once()
+        assert controller.running is False
+        assert controller._lease_owner is None
+
 
 class TestLogCallback:
     """Test log callback functionality."""
