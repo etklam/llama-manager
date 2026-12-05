@@ -6,14 +6,21 @@ import threading
 import time
 from typing import Callable, Dict, List, Optional
 
+from asr_target import (
+    AsrApiConfig,
+    BACKEND_QWEN3_ASR_API,
+    BACKEND_WHISPER_CLI,
+    current_asr_backend,
+    resolve_asr_api_config,
+    urls_target_same_endpoint,
+    validate_asr_api_config,
+)
 from whisper_transcription import (
     TranscriptionRequest,
     WhisperTranscriber,
 )
 from transcription_runner import TranscriptionPresenter, TranscriptionRunner
 from translation.local_llm_translator import LocalLLMTranslator
-from translation.translator_factory import create_translator
-from translation.opencode_session import OpenCodeFileTranslator
 from translation.transport import FatalProviderError, ProviderUnavailableError
 from translation.preflight import PreflightPlan, plan_for_target, run_preflight
 from utils.atomic_io import CommitGate, atomic_write_text
@@ -116,6 +123,8 @@ class PipelineRunner:
         self._context_mode_snapshot = 'none'
         self._translation_config_snapshot: Optional[Dict] = None
         self._target_snapshot: Optional[LLMTarget] = None
+        self._asr_backend_snapshot = BACKEND_WHISPER_CLI
+        self._asr_api_snapshot: Optional[AsrApiConfig] = None
 
     @property
     def running(self) -> bool:
@@ -163,13 +172,15 @@ class PipelineRunner:
         whisper_model_name: str,
         whisper_model_dir: str,
         context_mode: Optional[str] = None,
+        asr_backend: Optional[str] = None,
+        asr_api: Optional[AsrApiConfig] = None,
     ) -> None:
         """
         Process files sequentially in the calling thread.
 
         For each file:
           - .srt / .txt: translate directly.
-          - media extensions: run Whisper, then translate the resulting SRT.
+          - media extensions: run Whisper / Qwen3-ASR, then translate the resulting SRT.
 
         Calls on_done(stopped: bool) when finished.
         """
@@ -186,7 +197,33 @@ class PipelineRunner:
 
         lease = None
         try:
-            model_path = self._resolve_whisper_model_path(whisper_model_dir, whisper_model_name)
+            effective_asr_backend = (
+                asr_backend
+                if asr_backend in (BACKEND_WHISPER_CLI, BACKEND_QWEN3_ASR_API)
+                else current_asr_backend(self._config_manager)
+            )
+            has_media = any(
+                Path(filepath).suffix.lower() in SUPPORTED_MEDIA
+                for filepath in files
+            )
+            self._asr_backend_snapshot = effective_asr_backend
+            self._asr_api_snapshot = None
+            model_path = ""
+            if effective_asr_backend == BACKEND_QWEN3_ASR_API:
+                if has_media:
+                    effective_asr_api = asr_api or resolve_asr_api_config(
+                        self._config_manager
+                    )
+                    api_err = validate_asr_api_config(effective_asr_api)
+                    if api_err:
+                        self.startup_error = api_err
+                        self._on_progress(f"Error: {api_err}")
+                        return
+                    self._asr_api_snapshot = effective_asr_api
+            else:
+                model_path = self._resolve_whisper_model_path(
+                    whisper_model_dir, whisper_model_name
+                )
             # Preflight once per run, before any transcription. The caller
             # checks that the server process is up (local mode), but a process
             # that is still loading a model answers nothing: without this, the
@@ -197,6 +234,22 @@ class PipelineRunner:
             target = getattr(self, 'run_target', None) or resolve_llm_target(
                 self._config_manager, self._get_port, self._get_current_model
             )
+            if (
+                effective_asr_backend == BACKEND_QWEN3_ASR_API
+                and has_media
+                and self._asr_api_snapshot is not None
+                and target.mode == 'local'
+                and urls_target_same_endpoint(
+                    self._asr_api_snapshot.base_url, target.api_url
+                )
+            ):
+                conflict_msg = (
+                    "Qwen3-ASR API 與本地翻譯 llama-server 指向同一個本機連接埠 "
+                    f"({target.api_url})；請為 ASR 伺服器改用不同連接埠或切換翻譯後端。"
+                )
+                self.startup_error = conflict_msg
+                self._on_progress(f"Error: {conflict_msg}")
+                return
             server = getattr(self, 'local_server', None)
             if server is not None and target.mode == 'local':
                 candidate = server.lease('pipeline')
@@ -239,8 +292,13 @@ class PipelineRunner:
                         ):
                             self._on_file_completed(filepath)
                     elif ext in SUPPORTED_MEDIA:
+                        prefix = (
+                            "Qwen3-ASR"
+                            if effective_asr_backend == BACKEND_QWEN3_ASR_API
+                            else "Whisper"
+                        )
                         self._on_progress(
-                            f"[{i+1}/{len(files)}] Whisper: {Path(filepath).name}"
+                            f"[{i+1}/{len(files)}] {prefix}: {Path(filepath).name}"
                         )
                         srt_path = self._run_whisper(
                             filepath, whisper_cli_path, model_path, language
@@ -320,6 +378,13 @@ class PipelineRunner:
         model_path: str,
         language: str,
     ) -> TranscriptionRequest:
+        if self._asr_backend_snapshot == BACKEND_QWEN3_ASR_API:
+            return TranscriptionRequest(
+                source=Path(filepath),
+                language=language,
+                backend=BACKEND_QWEN3_ASR_API,
+                asr_api=self._asr_api_snapshot,
+            )
         threads = self._config_manager.get("whisper.threads", 8)
         chunk_enabled = chunking_enabled(self._config_manager)
         return TranscriptionRequest(
@@ -329,6 +394,7 @@ class PipelineRunner:
             language=language,
             threads=threads,
             chunk_long_audio=chunk_enabled,
+            backend=BACKEND_WHISPER_CLI,
         )
 
     # ------------------------------------------------------------------
@@ -350,7 +416,7 @@ class PipelineRunner:
         unchanged.
         """
         if self._translator is None or config != self._translator_config:
-            self._translator = create_translator(config, local_factory=LocalLLMTranslator)
+            self._translator = LocalLLMTranslator(config)
             self._translator_config = dict(config)
         return self._translator
 
@@ -392,19 +458,6 @@ class PipelineRunner:
         # the write suppresses publication instead of racing it.
         commit_gate = CommitGate(lambda: getattr(self, '_stop_requested', False))
         translator = self._get_translator(config)
-
-        if isinstance(translator, OpenCodeFileTranslator):
-            translated = translator.translate_file(
-                source, target_lang,
-                cancel_check=lambda: getattr(self, '_stop_requested', False),
-                progress_callback=lambda c, t, status: self._on_progress(f'{source.name}: {status}'),
-                log_callback=lambda level, msg: self._on_log(f'[{level}] {msg}'),
-            )
-            if not commit_gate.commit(lambda: atomic_write_text(out_path, translated)):
-                self._on_progress(f'Cancelled before commit: {source.name}')
-                return False
-            self._on_progress(f'Saved: {Path(out_path).name}')
-            return True
 
         if source.suffix.lower() == '.txt':
             # TXT is full-text translation: one request with its own budget

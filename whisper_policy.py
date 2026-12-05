@@ -44,30 +44,34 @@ class ChunkPlan:
     chunk_count: int
 
 
-def decide(duration_seconds: float) -> ChunkPlan:
+def decide(
+    duration_seconds: float,
+    chunk_seconds: float = CHUNK_SECONDS,
+) -> ChunkPlan:
     """Decide how one media duration is transcribed.
 
-    Long media (over CHUNK_SECONDS, with the probe's epsilon so a float that
-    rounds just past the boundary is not spuriously chunked) is Chunked;
+    Long media (over ``chunk_seconds``, with the probe's epsilon so a float
+    that rounds just past the boundary is not spuriously chunked) is Chunked;
     everything else stays a single Transcription. The chunk count is chosen so
     rounding never produces a zero-length final chunk.
     """
-    if duration_seconds > CHUNK_SECONDS + _CHUNK_TIME_EPSILON:
+    effective_chunk = max(MIN_FINAL_CHUNK_SECONDS * 2, float(chunk_seconds))
+    if duration_seconds > effective_chunk + _CHUNK_TIME_EPSILON:
         chunk_count = max(
             1,
             math.ceil(
-                (duration_seconds - _CHUNK_TIME_EPSILON) / CHUNK_SECONDS
+                (duration_seconds - _CHUNK_TIME_EPSILON) / effective_chunk
             ),
         )
         if chunk_count > 1:
-            final_chunk = duration_seconds - (chunk_count - 1) * CHUNK_SECONDS
+            final_chunk = duration_seconds - (chunk_count - 1) * effective_chunk
             if final_chunk < MIN_FINAL_CHUNK_SECONDS:
                 # Merge the rounding artifact into the previous chunk.
                 chunk_count -= 1
         if chunk_count == 1:
-            return ChunkPlan(False, CHUNK_SECONDS, 1)
-        return ChunkPlan(True, CHUNK_SECONDS, chunk_count)
-    return ChunkPlan(False, CHUNK_SECONDS, 1)
+            return ChunkPlan(False, effective_chunk, 1)
+        return ChunkPlan(True, effective_chunk, chunk_count)
+    return ChunkPlan(False, effective_chunk, 1)
 
 
 def chunking_enabled(config_manager: ConfigManager) -> bool:

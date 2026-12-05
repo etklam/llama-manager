@@ -7,8 +7,8 @@ from typing import Callable
 
 from pipeline_card import PipelineCard
 from llm_target import (
-    MODE_LOCAL, MODE_REMOTE, MODE_OPENCODE, current_mode, set_mode,
-    active_profile, list_profiles, set_active_profile, opencode_target,
+    MODE_LOCAL, MODE_REMOTE, current_mode, set_mode,
+    active_profile, list_profiles, set_active_profile,
 )
 from whisper_transcription import WhisperTranscriber
 from ui_kit import Section, StatusLine
@@ -60,7 +60,6 @@ class WorkbenchSurface(ttk.Frame):
         self._backend_choices = {}
         self._backend_cards = {}
         labels = ((MODE_LOCAL, "模型伺服器", "使用 llama-server"),
-                  (MODE_OPENCODE, "OpenCode CLI", "使用 OpenCode 翻譯"),
                   (MODE_REMOTE, "遠端 API", "使用遠端 API"))
         for column, (mode, title, choice) in enumerate(labels):
             host.columnconfigure(column, weight=1, uniform="backend")
@@ -91,17 +90,6 @@ class WorkbenchSurface(ttk.Frame):
         self._stop_button.pack(side="left", padx=SPACE["snug"])
         ttk.Button(buttons, text="設定…", width=4, command=self._on_goto_server).pack(side="left")
 
-        cli = self._backend_cards[MODE_OPENCODE].body
-        ttk.Label(cli, text="Whisper 轉錄 → OpenCode 翻譯；無需啟動 llama-server。",
-                  wraplength=220, style="Micro.TLabel", justify="left").grid(
-            row=1, column=0, sticky="w", pady=SPACE["snug"])
-        self._opencode_model_label = ttk.Label(cli, text="", wraplength=220,
-                                               justify="left", style="MonoMuted.TLabel")
-        self._opencode_model_label.grid(row=2, column=0, sticky="w")
-        self._opencode_button = ttk.Button(cli, text="OpenCode 設定…",
-                                           command=self._open_opencode_settings)
-        self._opencode_button.grid(row=3, column=0, sticky="w", pady=(SPACE["base"], 0))
-
         remote = self._backend_cards[MODE_REMOTE].body
         ttk.Label(remote, text="使用已設定的 API 模型翻譯，無需啟動 llama-server。",
                   wraplength=220, style="Micro.TLabel", justify="left").grid(
@@ -120,8 +108,6 @@ class WorkbenchSurface(ttk.Frame):
 
     def _refresh_backends(self):
         self._backend_var.set(current_mode(self._config))
-        target = opencode_target(self._config)
-        self._opencode_model_label.config(text=target.model or "尚未設定 OpenCode 模型")
         profiles = list_profiles(self._config)
         self._remote_profile_combo['values'] = [p.get('name', '') for p in profiles]
         active = active_profile(self._config)
@@ -135,10 +121,6 @@ class WorkbenchSurface(ttk.Frame):
         self.set_server_state(running, port=port)
         if hasattr(self, 'pipeline_card'):
             self.pipeline_card._refresh_llm_label()
-
-    def _open_opencode_settings(self):
-        from opencode_settings_dialog import OpenCodeSettingsDialog
-        OpenCodeSettingsDialog(self, self._config, self._refresh_backends)
 
     def _open_remote_settings(self):
         from llm_settings_dialog import LLMSettingsDialog

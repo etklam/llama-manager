@@ -12,7 +12,24 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, List, Optional, Protocol, Union
 
+from asr_target import (
+    AsrApiConfig,
+    BACKEND_QWEN3_ASR_API,
+    BACKEND_WHISPER_CLI,
+    FORMAT_JSON,
+    TIMESTAMP_AUTO,
+    TIMESTAMP_SERVER,
+    TIMESTAMP_SILENCE,
+    UPLOAD_FLAC,
+    validate_asr_api_config,
+)
 from constants import VIDEO_EXTENSIONS
+from qwen3_asr_adapter import (
+    OpenAIAudioAdapter,
+    TranscriptionCancelledError,
+    clean_qwen_asr_text,
+    parse_silencedetect_output,
+)
 from utils.srt_parser import Cue, generate_srt_from_list, parse_srt_from_file
 from whisper_policy import ChunkPlan, decide
 
@@ -20,12 +37,14 @@ from whisper_policy import ChunkPlan, decide
 @dataclass(frozen=True)
 class TranscriptionRequest:
     source: Path
-    cli_path: Path
-    model_path: Path
+    cli_path: Path = Path("")
+    model_path: Path = Path("")
     language: str = "auto"
     threads: int = 8
     output_dir: Optional[Path] = None
     chunk_long_audio: bool = False
+    backend: str = BACKEND_WHISPER_CLI
+    asr_api: Optional[AsrApiConfig] = None
 
 
 @dataclass(frozen=True)
@@ -60,10 +79,42 @@ class CancellationToken:
     def __init__(self):
         self._event = threading.Event()
         self._commit_lock = threading.Lock()
+        self._callbacks: List[Callable[[], None]] = []
+
+    def on_cancel(self, callback: Callable[[], None]) -> Callable[[], None]:
+        """Register a callback invoked on cancel; return an unregister callable."""
+        already_cancelled = False
+        with self._commit_lock:
+            if self._event.is_set():
+                already_cancelled = True
+            else:
+                self._callbacks.append(callback)
+        if already_cancelled:
+            try:
+                callback()
+            except Exception:
+                pass
+            return lambda: None
+
+        def unregister() -> None:
+            with self._commit_lock:
+                try:
+                    self._callbacks.remove(callback)
+                except ValueError:
+                    pass
+
+        return unregister
 
     def cancel(self) -> None:
         with self._commit_lock:
             self._event.set()
+            callbacks = list(self._callbacks)
+            self._callbacks.clear()
+        for callback in callbacks:
+            try:
+                callback()
+            except Exception:
+                pass
 
     @property
     def cancelled(self) -> bool:
@@ -135,6 +186,8 @@ def _run_process(
     cancellation: CancellationToken,
     emit: Callable[[TranscriptionEvent], None],
     stage: str,
+    *,
+    emit_diagnostics: bool = True,
 ) -> str:
     if cancellation.cancelled:
         raise _ProcessCancelled()
@@ -163,7 +216,8 @@ def _run_process(
                 line = raw_line.rstrip()
                 if line:
                     lines.append(line)
-                    emit(TranscriptionEvent(stage, "diagnostic", message=line))
+                    if emit_diagnostics:
+                        emit(TranscriptionEvent(stage, "diagnostic", message=line))
         except (OSError, ValueError):
             # The main thread may close the pipe during cancellation.
             pass
@@ -298,6 +352,66 @@ class FfmpegMediaAdapter:
         if not destination.exists():
             raise RuntimeError("ffmpeg produced no chunk WAV")
 
+    def detect_speech_segments(
+        self,
+        source: Path,
+        total_duration: float,
+        *,
+        noise_db: float,
+        min_silence_duration: float,
+        max_segment_seconds: float,
+        cancellation: CancellationToken,
+        emit: Callable[[TranscriptionEvent], None],
+    ) -> List[tuple[float, float]]:
+        output = _run_process(
+            [
+                self.ffmpeg_path, "-hide_banner", "-nostats",
+                "-i", str(source),
+                "-af", (
+                    f"silencedetect=noise={noise_db:.1f}dB"
+                    f":d={min_silence_duration:.2f}"
+                ),
+                "-f", "null", "-",
+            ],
+            cancellation,
+            emit,
+            "segmenting",
+            emit_diagnostics=False,
+        )
+        return parse_silencedetect_output(
+            output,
+            total_duration,
+            max_segment_seconds=max_segment_seconds,
+        )
+
+    def encode_upload_audio(
+        self,
+        source_wav: Path,
+        destination: Path,
+        upload_format: str,
+        cancellation: CancellationToken,
+        emit: Callable[[TranscriptionEvent], None],
+    ) -> Path:
+        if upload_format != UPLOAD_FLAC:
+            return source_wav
+        _run_process(
+            [
+                self.ffmpeg_path, "-y",
+                "-i", str(source_wav),
+                "-ac", "1",
+                "-ar", "16000",
+                "-c:a", "flac",
+                str(destination),
+            ],
+            cancellation,
+            emit,
+            "preparing",
+            emit_diagnostics=False,
+        )
+        if not destination.exists():
+            raise RuntimeError("ffmpeg produced no FLAC upload file")
+        return destination
+
 
 def _is_ansi_safe(text: str) -> bool:
     """Can this path survive whisper-cli's narrow (ANSI codepage) handling?
@@ -418,9 +532,16 @@ class WhisperTranscriber:
         self,
         media: Optional[MediaAdapter] = None,
         whisper: Optional[WhisperAdapter] = None,
+        api_adapter: Optional[OpenAIAudioAdapter] = None,
     ):
         self._media = media or FfmpegMediaAdapter()
         self._whisper = whisper or WhisperCliAdapter()
+        self._api_adapter = api_adapter
+
+    def _get_api_adapter(self) -> OpenAIAudioAdapter:
+        if self._api_adapter is None:
+            self._api_adapter = OpenAIAudioAdapter()
+        return self._api_adapter
 
     def set_media_tools(self, ffmpeg_path: str | Path,
                         ffprobe_path: str | Path) -> None:
@@ -464,6 +585,10 @@ class WhisperTranscriber:
                 return Failed(stage, f"Input file not found: {source}")
             if cancellation.cancelled:
                 return Cancelled()
+            if request.backend == BACKEND_QWEN3_ASR_API:
+                api_error = validate_asr_api_config(request.asr_api)
+                if api_error:
+                    return Failed(stage, api_error)
 
             emit(TranscriptionEvent(stage, "started"))
             prepared = self._media.prepare_audio(
@@ -473,7 +598,17 @@ class WhisperTranscriber:
             emit(TranscriptionEvent(stage, "completed"))
 
             candidate = workspace / "result.srt"
-            if request.chunk_long_audio:
+            if request.backend == BACKEND_QWEN3_ASR_API:
+                stage = "probing"
+                emit(TranscriptionEvent(stage, "started"))
+                duration = self._media.duration_seconds(prepared, cancellation, emit)
+                if cancellation.cancelled:
+                    return Cancelled()
+                emit(TranscriptionEvent(stage, "completed"))
+                self._transcribe_via_api(
+                    prepared, duration, workspace, candidate,
+                    request, cancellation, emit)
+            elif request.chunk_long_audio:
                 stage = "probing"
                 emit(TranscriptionEvent(stage, "started"))
                 duration = self._media.duration_seconds(prepared, cancellation, emit)
@@ -500,7 +635,12 @@ class WhisperTranscriber:
             if cancellation.cancelled:
                 return Cancelled()
             if not candidate.exists():
-                return Failed(stage, "whisper-cli produced no SRT")
+                missing_msg = (
+                    "ASR API produced no SRT"
+                    if request.backend == BACKEND_QWEN3_ASR_API
+                    else "whisper-cli produced no SRT"
+                )
+                return Failed(stage, missing_msg)
 
             stage = "committing"
             emit(TranscriptionEvent(stage, "started"))
@@ -510,7 +650,7 @@ class WhisperTranscriber:
                 return Cancelled()
             emit(TranscriptionEvent(stage, "completed"))
             return Completed(final_srt)
-        except _ProcessCancelled:
+        except (_ProcessCancelled, TranscriptionCancelledError):
             return Cancelled()
         except _StageFailure as exc:
             if cancellation.cancelled:
@@ -542,6 +682,269 @@ class WhisperTranscriber:
         except Exception as exc:
             raise _StageFailure(stage, str(exc)) from exc
         emit(TranscriptionEvent(stage, "completed"))
+
+    def _prepare_upload_file(
+        self,
+        wav_path: Path,
+        upload_path: Path,
+        upload_format: str,
+        cancellation: CancellationToken,
+        emit: Callable[[TranscriptionEvent], None],
+    ) -> tuple[Path, Optional[Path]]:
+        if upload_format != UPLOAD_FLAC or not hasattr(self._media, "encode_upload_audio"):
+            return wav_path, None
+        try:
+            encoded = self._media.encode_upload_audio(
+                wav_path, upload_path, upload_format, cancellation, emit
+            )
+        except (_ProcessCancelled, TranscriptionCancelledError):
+            raise
+        except Exception as exc:
+            raise _StageFailure("preparing", str(exc)) from exc
+        cleanup = encoded if encoded != wav_path else None
+        return encoded, cleanup
+
+    def _transcribe_via_api(
+        self,
+        prepared: Path,
+        duration: float,
+        workspace: Path,
+        candidate: Path,
+        request: TranscriptionRequest,
+        cancellation: CancellationToken,
+        emit: Callable[[TranscriptionEvent], None],
+    ) -> None:
+        api_cfg = request.asr_api
+        assert api_cfg is not None
+        adapter = self._get_api_adapter()
+        with adapter.open_session(api_cfg, cancellation) as client:
+            use_silence_directly = (
+                api_cfg.timestamp_mode == TIMESTAMP_SILENCE
+                or (
+                    api_cfg.timestamp_mode == TIMESTAMP_AUTO
+                    and api_cfg.response_format == FORMAT_JSON
+                )
+            )
+            if use_silence_directly:
+                self._transcribe_via_silence_segments(
+                    prepared, duration, workspace, candidate,
+                    request, api_cfg, adapter, client, cancellation, emit,
+                )
+                return
+
+            plan = decide(duration, chunk_seconds=api_cfg.chunk_seconds)
+            if not plan.chunked:
+                stage = "transcribing"
+                emit(TranscriptionEvent(stage, "started"))
+                upload_file, cleanup = self._prepare_upload_file(
+                    prepared, workspace / "upload.flac", api_cfg.upload_format,
+                    cancellation, emit,
+                )
+                try:
+                    try:
+                        first_result = adapter.transcribe_chunk(
+                            upload_file, candidate, request, cancellation, emit,
+                            client=client,
+                        )
+                    except (_ProcessCancelled, TranscriptionCancelledError):
+                        raise
+                    except Exception as exc:
+                        raise _StageFailure(stage, str(exc)) from exc
+                finally:
+                    if cleanup is not None:
+                        cleanup.unlink(missing_ok=True)
+                if cancellation.cancelled:
+                    return
+                if first_result.has_timestamps:
+                    emit(TranscriptionEvent(stage, "completed"))
+                    return
+            else:
+                chunk_srts: List[Path] = []
+                offsets: List[float] = []
+                preferred_fmt: Optional[str] = None
+                need_silence_fallback = False
+
+                for index in range(plan.chunk_count):
+                    if cancellation.cancelled:
+                        return
+                    start = index * plan.chunk_seconds
+                    chunk_duration = min(plan.chunk_seconds, duration - start)
+                    audio_path = workspace / f"chunk-{index:03d}.wav"
+                    srt_path = workspace / f"chunk-{index:03d}.srt"
+                    emit(TranscriptionEvent(
+                        "chunking", "progress", current=index + 1,
+                        total=plan.chunk_count))
+                    try:
+                        self._media.render_chunk(
+                            prepared, start, chunk_duration, audio_path,
+                            cancellation, emit)
+                    except (_ProcessCancelled, TranscriptionCancelledError):
+                        raise
+                    except Exception as exc:
+                        raise _StageFailure("chunking", str(exc)) from exc
+                    if cancellation.cancelled:
+                        return
+
+                    emit(TranscriptionEvent(
+                        "transcribing", "started", current=index + 1,
+                        total=plan.chunk_count))
+                    upload_file, cleanup = self._prepare_upload_file(
+                        audio_path, workspace / f"chunk-{index:03d}.flac",
+                        api_cfg.upload_format, cancellation, emit,
+                    )
+                    try:
+                        try:
+                            res = adapter.transcribe_chunk(
+                                upload_file, srt_path, request, cancellation, emit,
+                                client=client, preferred_format=preferred_fmt,
+                            )
+                        except (_ProcessCancelled, TranscriptionCancelledError):
+                            raise
+                        except Exception as exc:
+                            raise _StageFailure("transcribing", str(exc)) from exc
+                    finally:
+                        if cleanup is not None:
+                            cleanup.unlink(missing_ok=True)
+                        audio_path.unlink(missing_ok=True)
+
+                    if cancellation.cancelled:
+                        return
+                    if index == 0 and not res.has_timestamps:
+                        need_silence_fallback = True
+                        break
+                    if not res.has_timestamps or not srt_path.exists():
+                        raise _StageFailure(
+                            "transcribing",
+                            f"chunk {index + 1} 未回傳有效時間軸字幕",
+                        )
+                    preferred_fmt = res.resolved_format
+                    emit(TranscriptionEvent(
+                        "transcribing", "completed", current=index + 1,
+                        total=plan.chunk_count))
+                    chunk_srts.append(srt_path)
+                    offsets.append(start)
+
+                if not need_silence_fallback:
+                    self._merge_srt_chunks(chunk_srts, offsets, candidate, emit)
+                    return
+
+            if api_cfg.timestamp_mode == TIMESTAMP_SERVER:
+                raise _StageFailure(
+                    "transcribing",
+                    "端點未回傳時間軸（SRT / verbose_json）；請確認伺服器已掛載 "
+                    "Qwen3-ForcedAligner，或將時間軸模式改為「自動偵測」／「FFmpeg 靜音切段」。",
+                )
+            emit(TranscriptionEvent(
+                "transcribing",
+                "diagnostic",
+                message="端點未回傳時間軸（僅提供純文字輸出），自動切換為 FFmpeg 靜音切段產生 SRT。",
+            ))
+            self._transcribe_via_silence_segments(
+                prepared, duration, workspace, candidate,
+                request, api_cfg, adapter, client, cancellation, emit,
+            )
+
+    def _transcribe_via_silence_segments(
+        self,
+        prepared: Path,
+        duration: float,
+        workspace: Path,
+        candidate: Path,
+        request: TranscriptionRequest,
+        api_cfg: AsrApiConfig,
+        adapter: OpenAIAudioAdapter,
+        client,
+        cancellation: CancellationToken,
+        emit: Callable[[TranscriptionEvent], None],
+    ) -> None:
+        stage = "segmenting"
+        emit(TranscriptionEvent(stage, "started"))
+        if not hasattr(self._media, "detect_speech_segments"):
+            raise _StageFailure(stage, "媒體轉接器不支援 FFmpeg 靜音切段。")
+        try:
+            segments = self._media.detect_speech_segments(
+                prepared,
+                duration,
+                noise_db=api_cfg.silence_noise_db,
+                min_silence_duration=api_cfg.silence_min_duration,
+                max_segment_seconds=api_cfg.max_segment_seconds,
+                cancellation=cancellation,
+                emit=emit,
+            )
+        except (_ProcessCancelled, TranscriptionCancelledError):
+            raise
+        except Exception as exc:
+            raise _StageFailure(stage, str(exc)) from exc
+        if cancellation.cancelled:
+            return
+        emit(TranscriptionEvent(stage, "completed"))
+        emit(TranscriptionEvent(
+            stage,
+            "diagnostic",
+            message=f"FFmpeg 靜音切段完成：共 {len(segments)} 個語音片段。",
+        ))
+        if not segments:
+            candidate.write_text("", encoding="utf-8")
+            emit(TranscriptionEvent(
+                "transcribing",
+                "diagnostic",
+                message="未偵測到有效語音片段，輸出空字幕檔。",
+            ))
+            return
+
+        cues: List[Cue] = []
+        total = len(segments)
+        for index, (start_s, end_s) in enumerate(segments):
+            if cancellation.cancelled:
+                return
+            seg_wav = workspace / f"seg-{index:04d}.wav"
+            seg_flac = workspace / f"seg-{index:04d}.flac"
+            seg_dur = max(0.05, end_s - start_s)
+            try:
+                self._media.render_chunk(
+                    prepared, start_s, seg_dur, seg_wav, cancellation, emit
+                )
+            except (_ProcessCancelled, TranscriptionCancelledError):
+                raise
+            except Exception as exc:
+                raise _StageFailure("chunking", str(exc)) from exc
+            if cancellation.cancelled:
+                return
+
+            emit(TranscriptionEvent(
+                "transcribing", "progress", current=index + 1, total=total
+            ))
+            cleanup = None
+            try:
+                upload_file, cleanup = self._prepare_upload_file(
+                    seg_wav, seg_flac, api_cfg.upload_format, cancellation, emit
+                )
+                text = adapter.transcribe_plain_text(
+                    upload_file, request, cancellation, emit, client=client
+                )
+            except (_ProcessCancelled, TranscriptionCancelledError):
+                raise
+            except Exception as exc:
+                raise _StageFailure("transcribing", str(exc)) from exc
+            finally:
+                if cleanup is not None:
+                    cleanup.unlink(missing_ok=True)
+                seg_wav.unlink(missing_ok=True)
+
+            cleaned = clean_qwen_asr_text(text)
+            if cleaned:
+                start_ms = max(0, int(round(start_s * 1000)))
+                end_ms = max(start_ms + 1, int(round(end_s * 1000)))
+                cues.append(Cue(start_time=start_ms, end_time=end_ms, text=cleaned))
+
+        if cancellation.cancelled:
+            return
+        emit(TranscriptionEvent("merging", "started"))
+        try:
+            candidate.write_text(generate_srt_from_list(cues), encoding="utf-8")
+        except Exception as exc:
+            raise _StageFailure("merging", str(exc)) from exc
+        emit(TranscriptionEvent("merging", "completed"))
 
     def _transcribe_chunks(
         self,
@@ -588,6 +991,8 @@ class WhisperTranscriber:
                 raise
             except Exception as exc:
                 raise _StageFailure("transcribing", str(exc)) from exc
+            finally:
+                audio_path.unlink(missing_ok=True)
             if not srt_path.exists():
                 raise _StageFailure(
                     "transcribing", f"chunk {index + 1} produced no SRT")
@@ -597,6 +1002,15 @@ class WhisperTranscriber:
             chunk_srts.append(srt_path)
             offsets.append(start)
 
+        self._merge_srt_chunks(chunk_srts, offsets, candidate, emit)
+
+    @staticmethod
+    def _merge_srt_chunks(
+        chunk_srts: List[Path],
+        offsets: List[float],
+        candidate: Path,
+        emit: Callable[[TranscriptionEvent], None],
+    ) -> None:
         emit(TranscriptionEvent("merging", "started"))
         try:
             merged: List[Cue] = []

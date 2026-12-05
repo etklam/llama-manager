@@ -331,7 +331,7 @@ def read_text_auto(path) -> str:
     """Read a small text file, falling back from UTF-8 to GBK.
 
     The GUI accepts subtitles produced by tools that default to either
-    encoding; using one shared helper keeps SRT, TXT and OpenCode inputs from
+    encoding; using one shared helper keeps SRT and TXT inputs from
     disagreeing about which files are readable.
     """
     return decode_text_bytes(Path(path).read_bytes())

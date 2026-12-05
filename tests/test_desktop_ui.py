@@ -38,6 +38,12 @@ def test_tabs_fit_minimum_window_width(desktop):
     assert max(widths.values()) <= desktop.root.minsize()[0], widths
 
 
+def test_workbench_exposes_local_and_remote_peer_backends(desktop):
+    cards = desktop.main_tab._backend_cards
+    assert set(cards) == {"local", "remote"}
+    assert desktop.main_tab.winfo_reqwidth() <= 1100
+
+
 def test_both_translation_entries_expose_story_context_mode(desktop):
     expected = ('標準翻譯', '全文理解翻譯')
     subtitle_combo = desktop.subtitle_tab._context_mode_combo

@@ -49,17 +49,27 @@
     "language": "auto",
     "threads": 8,
     "chunk_long_audio": false,
-    "download_dir": ""
+    "download_dir": "",
+    "backend": "whisper_cli",
+    "qwen3_asr": {
+      "base_url": "http://127.0.0.1:8081/v1",
+      "model": "qwen3-asr",
+      "api_key_env": "",
+      "proxy": "",
+      "timeout_seconds": 300,
+      "timestamp_mode": "auto",
+      "response_format": "auto",
+      "chunk_seconds": 240,
+      "silence_noise_db": -35.0,
+      "silence_min_duration": 0.4,
+      "max_segment_seconds": 25.0,
+      "upload_format": "wav"
+    }
   },
   "llm": {
     "mode": "local",
     "active_profile_id": "",
-    "profiles": [],
-    "opencode": {
-      "executable": "opencode",
-      "model": "",
-      "timeout_seconds": 1800
-    }
+    "profiles": []
   },
   "models": {
     "models": []

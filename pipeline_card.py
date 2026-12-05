@@ -11,13 +11,21 @@ from tkinter import ttk, messagebox
 import threading
 from pathlib import Path
 
+from asr_target import (
+    BACKEND_QWEN3_ASR_API,
+    BACKEND_WHISPER_CLI,
+    current_asr_backend,
+    resolve_asr_api_config,
+    urls_target_same_endpoint,
+    validate_asr_api_config,
+)
 from base_registry import BaseModelRegistry
 from pipeline_runner import PipelineRunner
 from whisper_transcription import WhisperTranscriber
 from constants import (
     SUPPORTED_MEDIA, SUPPORTED_SUBTITLE, WHISPER_LANGUAGES, TARGET_LANGUAGES,
 )
-from llm_target import current_mode, resolve_llm_target
+from llm_target import api_url_for_port, current_mode, resolve_llm_target
 from ui_helpers import (
     CHANNEL_PIPELINE, populate_language_combo, extract_combo_code, run_bus,
 )
@@ -169,11 +177,15 @@ class PipelineCard(ttk.Frame):
             values=list(CONTEXT_MODE_LABELS.values()), state="readonly")
         self._pipe_context_mode_combo.pack(fill="x")
 
-        # Mirror the app-wide backend selected in the Workbench cards or
-        # Subtitle surface. The run snapshots this target before dispatch.
+        # Mirror the app-wide ASR and LLM backends selected on sibling
+        # surfaces. The run snapshots both targets before dispatch.
+        self._asr_label = ttk.Label(settings, text="", style="Micro.TLabel",
+                                    wraplength=260, justify="left")
+        self._asr_label.grid(row=1, column=0, sticky="w", pady=(SPACE["snug"], 0))
         self._llm_label = ttk.Label(settings, text="", style="Micro.TLabel",
                                     wraplength=260, justify="left")
-        self._llm_label.grid(row=1, column=0, sticky="w", pady=(SPACE["snug"], 0))
+        self._llm_label.grid(row=2, column=0, sticky="w", pady=(SPACE["hair"], 0))
+        self._refresh_asr_label()
 
     def _create_controls(self, parent):
         controls = ttk.Frame(parent, style="Surface.TFrame")
@@ -204,15 +216,34 @@ class PipelineCard(ttk.Frame):
         saved_context = self._config.get("ui.context_mode", "none")
         self._pipe_context_mode_var.set(
             CONTEXT_MODE_LABELS.get(saved_context, CONTEXT_MODE_LABELS['none']))
+        self._refresh_asr_label()
         self._refresh_llm_label()
+
+    def _refresh_asr_label(self):
+        """Show active transcription backend and disable .bin selector for API mode."""
+        try:
+            backend = current_asr_backend(self._config)
+            if backend == BACKEND_QWEN3_ASR_API:
+                cfg = resolve_asr_api_config(self._config)
+                if hasattr(self, '_pipe_wmodel_combo'):
+                    self._pipe_wmodel_combo.config(state='disabled')
+                if hasattr(self, '_asr_label'):
+                    self._asr_label.config(
+                        text=f"轉錄後端：Qwen3-ASR API · {cfg.model or '(未設定模型)'}")
+            else:
+                if hasattr(self, '_pipe_wmodel_combo'):
+                    self._pipe_wmodel_combo.config(state='readonly')
+                if hasattr(self, '_asr_label'):
+                    self._asr_label.config(text="轉錄後端：本地 whisper.cpp")
+        except Exception:
+            if hasattr(self, '_asr_label'):
+                self._asr_label.config(text="")
 
     def _refresh_llm_label(self):
         """Show which LLM backend a run will use (remote name, or local)."""
         try:
             target = resolve_llm_target(
                 self._config, self._get_port, self._get_current_model)
-            if hasattr(self, '_pipe_context_mode_combo'):
-                self._pipe_context_mode_combo.config(state='disabled' if target.mode == 'opencode' else 'readonly')
             if target.mode != 'local':
                 self._llm_label.config(
                     text=f"翻譯後端：{target.name} · {target.model or '(未設定模型)'}")
@@ -264,35 +295,58 @@ class PipelineCard(ttk.Frame):
             messagebox.showwarning("沒有檔案", "請先選擇要處理的檔案。")
             return
 
+        asr_backend = current_asr_backend(self._config)
+        asr_api = None
         has_media = any(Path(f).suffix.lower() in SUPPORTED_MEDIA for f in self._pipe_files)
         if has_media:
-            cli_path = self._config.get("whisper.cli_path", "")
-            if not cli_path:
-                messagebox.showwarning(
-                    "尚未設定 whisper-cli",
-                    "佇列中有影音檔，請先在「語音轉錄」設定 whisper-cli 路徑。")
-                return
-            if not self._pipe_wmodel_var.get():
-                messagebox.showwarning("尚未選擇模型", "請選擇一個轉錄模型。")
-                return
+            if asr_backend == BACKEND_QWEN3_ASR_API:
+                asr_api = resolve_asr_api_config(self._config)
+                api_err = validate_asr_api_config(asr_api)
+                if api_err:
+                    messagebox.showwarning("ASR API 設定不完整", api_err)
+                    return
+                if current_mode(self._config) == 'local':
+                    local_llm_url = api_url_for_port(
+                        self._get_port(), self._config.get('server.host', 'localhost'))
+                    if urls_target_same_endpoint(asr_api.base_url, local_llm_url):
+                        messagebox.showwarning(
+                            "連接埠衝突",
+                            "Qwen3-ASR API 與本地翻譯 llama-server 指向同一個本機連接埠。\n"
+                            "請為 ASR 伺服器改用不同連接埠（例如 8081），或將翻譯後端切換為遠端 API。",
+                        )
+                        return
+            else:
+                cli_path = self._config.get("whisper.cli_path", "")
+                if not cli_path:
+                    messagebox.showwarning(
+                        "尚未設定 whisper-cli",
+                        "佇列中有影音檔，請先在「語音轉錄」設定 whisper-cli 路徑。")
+                    return
+                if not self._pipe_wmodel_var.get():
+                    messagebox.showwarning("尚未選擇模型", "請選擇一個轉錄模型。")
+                    return
 
         self._pipe_start_btn.state(("disabled",))
         self._pipe_stop_btn.state(("!disabled",))
         checking = {
             'local': '檢查本地 llama-server…',
             'remote': '檢查遠端 LLM 連線…',
-            'opencode': '檢查 OpenCode CLI…（無需 llama-server）',
-        }[current_mode(self._config)]
+        }.get(current_mode(self._config), '檢查 LLM 連線…')
         self._pipe_status.set("busy", checking)
         run_bus.begin(CHANNEL_PIPELINE, "管線啟動中", checking)
 
         # Read every Tk variable here, on the UI thread, and freeze it for
         # the run: the worker thread never touches a mutable Tk variable.
+        model_name = (
+            self._pipe_wmodel_var.get()
+            if asr_backend == BACKEND_WHISPER_CLI
+            else ""
+        )
         run = {
             'files': list(self._pipe_files),
-            'cli_path': Path(self._config.get("whisper.cli_path", "")),
-            'model_name': self._pipe_wmodel_var.get(),
-            'model_dir': self._config.get("whisper.model_dir", ""),
+            'cli_path': Path(self._config.get("whisper.cli_path", "") or ""),
+            'model_name': model_name,
+            'model_dir': self._config.get("whisper.model_dir", "") or "",
             'language': extract_combo_code(self._pipe_lang_var.get()),
             'target_lang': extract_combo_code(self._pipe_target_var.get()),
             'replace_original': self._pipe_replace_var.get(),
@@ -301,6 +355,8 @@ class PipelineCard(ttk.Frame):
                 if hasattr(self, '_pipe_context_mode_var')
                 else self._config.get('ui.context_mode', 'none')
             ),
+            'asr_backend': asr_backend,
+            'asr_api': asr_api,
         }
 
         self._config.set("pipeline.language", run['language'])
@@ -345,6 +401,8 @@ class PipelineCard(ttk.Frame):
             whisper_model_name=run['model_name'],
             whisper_model_dir=run['model_dir'],
             context_mode=run['context_mode'],
+            asr_backend=run.get('asr_backend'),
+            asr_api=run.get('asr_api'),
         )
 
     def _pipeline_step(self, msg):

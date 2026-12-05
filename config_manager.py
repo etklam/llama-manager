@@ -12,6 +12,14 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from asr_target import (
+    ASR_BACKENDS,
+    RESPONSE_FORMATS,
+    SECRET_FIELDS as ASR_SECRET_FIELDS,
+    TIMESTAMP_MODES,
+    UPLOAD_FORMATS,
+    default_qwen3_asr_dict,
+)
 from utils.atomic_io import atomic_write_text
 
 
@@ -74,7 +82,10 @@ DEFAULT_CONFIG = {
         'last_model': '',
         'language': 'auto',
         'threads': 8,
-        'download_dir': ''
+        'chunk_long_audio': False,
+        'download_dir': '',
+        'backend': 'whisper_cli',
+        'qwen3_asr': default_qwen3_asr_dict(),
     },
     # Where translation LLM requests go. `local` is the llama-server this app
     # launches; `remote` is a saved OpenAI-compatible profile. Profiles never
@@ -84,7 +95,6 @@ DEFAULT_CONFIG = {
         'mode': 'local',
         'active_profile_id': '',
         'profiles': [],
-        'opencode': {'executable': 'opencode', 'model': '', 'timeout_seconds': 1800}
     }
 }
 
@@ -378,11 +388,43 @@ class ConfigManager:
                 if not isinstance(trans_config['enabled'], bool):
                     errors.append(f"'translation.enabled' must be a boolean, got {type(trans_config['enabled']).__name__}")
 
+        # Validate whisper section if it exists
+        if 'whisper' in self._config:
+            whisper_config = self._config['whisper']
+            if not isinstance(whisper_config, dict):
+                errors.append("'whisper' must be an object")
+            else:
+                if whisper_config.get('backend', 'whisper_cli') not in ASR_BACKENDS:
+                    errors.append(
+                        f"'whisper.backend' must be one of {', '.join(ASR_BACKENDS)}"
+                    )
+                if 'qwen3_asr' in whisper_config:
+                    qwen_cfg = whisper_config['qwen3_asr']
+                    if not isinstance(qwen_cfg, dict):
+                        errors.append("'whisper.qwen3_asr' must be an object")
+                    else:
+                        if any(k in qwen_cfg for k in ASR_SECRET_FIELDS):
+                            errors.append(
+                                "whisper.qwen3_asr must not store API keys in config.json"
+                            )
+                        if qwen_cfg.get('timestamp_mode', 'auto') not in TIMESTAMP_MODES:
+                            errors.append(
+                                "'whisper.qwen3_asr.timestamp_mode' must be 'auto', 'server' or 'silence'"
+                            )
+                        if qwen_cfg.get('response_format', 'auto') not in RESPONSE_FORMATS:
+                            errors.append(
+                                "'whisper.qwen3_asr.response_format' must be 'auto', 'srt', 'verbose_json' or 'json'"
+                            )
+                        if qwen_cfg.get('upload_format', 'wav') not in UPLOAD_FORMATS:
+                            errors.append(
+                                "'whisper.qwen3_asr.upload_format' must be 'wav' or 'flac'"
+                            )
+
         # Validate llm section if it exists
         if 'llm' in self._config:
             llm_config = self._config['llm']
-            if llm_config.get('mode', 'local') not in ('local', 'remote', 'opencode'):
-                errors.append("'llm.mode' must be 'local', 'remote' or 'opencode'")
+            if llm_config.get('mode', 'local') not in ('local', 'remote'):
+                errors.append("'llm.mode' must be 'local' or 'remote'")
             if not isinstance(llm_config.get('profiles', []), list):
                 errors.append("'llm.profiles' must be a list")
             for profile in llm_config.get('profiles', []) or []:

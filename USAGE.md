@@ -6,7 +6,7 @@
 
 - 介面設計與色票：[DESIGN.md](DESIGN.md)
 - 漫畫 OCR／翻譯（Beta）細節：[docs/manga-ocr-vulkan.md](docs/manga-ocr-vulkan.md)
-- OpenCode 翻譯後端：[docs/opencode-translation.md](docs/opencode-translation.md)
+- Qwen3-ASR / OpenAI 相容語音轉錄：[docs/qwen3-asr-api.md](docs/qwen3-asr-api.md)
 - 產品定位與使用情境：[PRODUCT.md](PRODUCT.md)
 
 ---
@@ -62,7 +62,7 @@ python3 llama_manager.py
 3. 到「工作台」，把一個短 `.srt` 拖進待處理清單，目標語言選 `zh-tw - Traditional Chinese`，按「開始處理」。
 4. 成功後在來源檔旁找到 `*_Traditional Chinese.srt`；管線成功的檔案會移到「已完成」。
 
-只做轉錄不需要 llama-server；只做字幕翻譯需要 LLM 後端；工作台管線需要 Whisper 與 LLM 兩者。
+只做轉錄不需要翻譯用的 llama-server（`whisper.cpp` 使用本機 CLI，`Qwen3-ASR API` 連向外部或獨立埠位的轉錄服務）；只做字幕翻譯需要 LLM 後端；工作台管線需要轉錄引擎與 LLM 兩者。
 
 ---
 
@@ -162,13 +162,42 @@ preset 會同步「字幕翻譯」的 Workers 到相同 slot 數。實際 worker
 ### 4.2 只做語音轉錄
 
 1. 到「語音轉錄」。
-2. 設定：
-   - `whisper-cli` 路徑。
-   - FFmpeg／ffprobe（留空代表 PATH）。
-   - Whisper 模型目錄，按「重新掃描」。
-   - 轉錄模型（例如 `kotoba-whisper-v2.0`）。
-   - 語言（日文選 `ja - Japanese`）。
-   - 執行緒數。
+2. 在「轉錄後端與設定」選擇 **轉錄引擎**，兩者共用下方的 **FFmpeg／ffprobe**（留空代表 PATH）與 **語言**（日文選 `ja - Japanese`；`auto` 交由模型自動偵測）：
+
+#### 模式 A：whisper.cpp（本機 CLI，預設）
+
+- 設定 `whisper-cli` 路徑。
+- 設定 Whisper 模型目錄並按「重新掃描」，選擇轉錄模型（例如 `kotoba-whisper-v2.0`）。
+- 調整執行緒數。
+- 長音訊可勾選「Chunk long audio (30 min, anti-repeat)」。
+
+#### 模式 B：Qwen3-ASR / OpenAI 相容 API
+
+適合在 **Intel iGPU（Vulkan）** 或 **AMD GPU（Vulkan）** 上透過 `llama-server`（載入 `Qwen3-ASR-*-GGUF` + `--mmproj`）、`qwen3-asr.cpp`、`qwen-asr-serve` 或遠端 OpenAI `/v1/audio/transcriptions` 端點進行轉錄；不需設定 `whisper-cli` 或 `.bin` 模型，也不需安裝 PyTorch／CUDA。
+
+- **Base URL**：預設 `http://127.0.0.1:8081/v1`（貼上 `/v1/audio/transcriptions` 或 `/audio/transcriptions` 會自動整理）。若工作台同時用本地 `8080` 的 `llama-server` 做翻譯，ASR 請改用不同連接埠（如 `8081`）。
+- **模型名稱**：例如 `qwen3-asr` 或 `Qwen/Qwen3-ASR-1.7B`，按 **測試連線** 會非阻塞檢查 `/models`（404 時改查 `/health`）並填入偵測到的模型清單。
+- **時間軸模式**：
+  - `自動偵測（支援時取時間軸，否則靜音切段）`（預設）：優先向端點請求 `verbose_json` → `srt`；若端點僅支援純文字（例如 `llama-server` 回報 `Only 'json' response_format is supported` 或只回 `{"text": ...}`），不偽造假時間軸，自動切換為 **FFmpeg `silencedetect` 靜音切段** 逐段送辨識並組成 SRT。
+  - `僅使用端點時間軸（需 ForcedAligner／SRT）`：嚴格要求端點回傳帶時間軸的 `verbose_json` 或 `srt`，否則失敗。
+  - `強制 FFmpeg 靜音切段（適用 llama-server）`：跳過格式探測，直接用 FFmpeg 靜音切段搭配 `response_format=json` 產出 SRT。
+- **回傳格式**：`自動（verbose_json → srt）`、`verbose_json`、`srt` 或 `json（純文字＋靜音切段）`。
+- **API Key 變數**／**Session Key**：本機端點可皆留空。環境變數名稱會存入設定檔，實際金鑰可暫存於本次執行的 Session Key（不寫入 `config.json`）。
+- **進階 API 與靜音切段設定**（折疊區塊）：
+  - **分段上限（秒）**：預設 `240` 秒（4 分鐘，避開 `Qwen3-ForcedAligner` 300 秒上限及 HTTP 體積限制）。
+  - **每請求逾時（秒）**：預設 `300`。
+  - **靜音門檻（dB）**／**最短靜音（秒）**／**單句上限（秒）**：預設 `-35.0 dB`、`0.4s`、`25.0s`。
+  - **上傳音訊格式**：`wav`（預設）或 `flac`（經 FFmpeg 壓縮減小網路上傳量）。
+  - **Proxy（非本機）**：本機 loopback 位址（`127.0.0.1`、`localhost`、`::1`）會自動略過系統 Proxy。
+
+Vulkan `llama-server`（Intel iGPU／AMD GPU）啟動範例（先以 `--list-devices` 確認 `Vulkan0`／`Vulkan1`）：
+
+```powershell
+llama-server.exe -m Qwen3-ASR-1.7B-Q8_0.gguf --mmproj Qwen3-ASR-1.7B-mmproj.gguf --device Vulkan0 -ngl 99 -c 4096 --host 127.0.0.1 --port 8081
+```
+
+更多細節與各類後端對照見 [docs/qwen3-asr-api.md](docs/qwen3-asr-api.md)。
+
 3. 把音訊／影片拖進清單，或按「加入資料夾」遞迴加入子目錄。
 4. 按「開始轉錄」。
 
@@ -181,7 +210,7 @@ preset 會同步「字幕翻譯」的 Workers 到相同 slot 數。實際 worker
 - 加入資料夾時會先過濾。
 - 開始轉錄前會再檢查一次，避免掃描後才出現的 SRT 被覆蓋。
 
-#### 長音訊分段
+#### 長音訊分段（whisper.cpp 模式）
 
 勾選「Chunk long audio (30 min, anti-repeat)」後：
 
@@ -189,6 +218,8 @@ preset 會同步「字幕翻譯」的 Workers 到相同 slot 數。實際 worker
 - 30 分鐘以下維持單次轉錄。
 - 超過 30 分鐘切成 30 分鐘 chunk，各自轉錄後合併時間軸。
 - 尾端若只剩不到 5 秒，會併回前一段，避免 whisper 對極短音訊回報失敗。
+
+（`Qwen3-ASR API` 模式改由「進階 API 與靜音切段設定」中的「分段上限（秒）」或靜音切段自動處理長音訊。）
 
 轉錄成功才會原子提交同名 `.srt`；取消或失敗不會破壞既有字幕。
 
@@ -200,6 +231,8 @@ preset 會同步「字幕翻譯」的 Workers 到相同 slot 數。實際 worker
 2. 每行貼一個 http／https 影片網址。
 3. 選擇輸出資料夾（預設在使用者資料目錄的 `downloads`）。
 4. 按「下載音訊並轉錄」。
+
+網址轉錄共用下方「轉錄後端與設定」所選的引擎（`whisper.cpp` CLI 或 `Qwen3-ASR / OpenAI 相容 API`）及「停止」按鈕；選用 API 模式時不需設定 `whisper-cli` 或 `.bin` 模型。
 
 每個網址會產生：
 
@@ -218,7 +251,7 @@ preset 會同步「字幕翻譯」的 Workers 到相同 slot 數。實際 worker
 1. 到「字幕翻譯」。
 2. 按「選擇檔案」或拖入 `.srt`／`.txt`。
 3. 選目標語言（預設 `zh-tw - Traditional Chinese`）。
-4. 選擇「LLM 連線」：本地 llama-server、遠端 API 或 OpenCode。
+4. 選擇「LLM 連線」：本地 llama-server 或遠端 API。
 5. 不勾「覆寫原檔」時另存新檔；勾選時覆寫輸入檔。
 6. 按「開始翻譯」。
 
@@ -258,12 +291,12 @@ preset 會同步「字幕翻譯」的 Workers 到相同 slot 數。實際 worker
 
 ### 4.5 工作台：轉錄 → 翻譯
 
-「工作台」是一次處理多個媒體或字幕的地方。
+「工作台」是一次處理多個媒體或字幕的地方。轉錄階段共用「語音轉錄」頁選定的轉錄引擎（`whisper.cpp` 或 `Qwen3-ASR API`），下方會顯示目前使用的轉錄後端與翻譯後端。
 
 1. 把影音檔、`.srt` 或 `.txt` 拖進「待處理」。
 2. 設定：
-   - 轉錄模型（只有媒體檔需要）。
-   - 來源語言（Whisper）。
+   - 轉錄模型（只有媒體檔且使用 `whisper.cpp` 時需要；切換為 `Qwen3-ASR API` 時此下拉選單會停用，也不檢查 `whisper-cli`）。
+   - 來源語言（轉錄用）。
    - 目標語言。
    - 翻譯模式。
    - 是否「覆寫原檔」。
@@ -271,17 +304,17 @@ preset 會同步「字幕翻譯」的 Workers 到相同 slot 數。實際 worker
 
 行為：
 
-- 媒體檔：先跑 Whisper 產生 SRT，再翻譯該 SRT。
-- `.srt`／`.txt`：跳過 Whisper，直接翻譯。
+- 媒體檔：先依選定轉錄引擎（Whisper 或 Qwen3-ASR API）產生 SRT，再翻譯該 SRT。
+- `.srt`／`.txt`：跳過轉錄，直接翻譯。
 - 成功檔案移到「已完成」。
 - 失敗檔案留在「待處理」，日誌保留原因。
 - 「清空」同時清空待處理與已完成。
 
-本地模式下，工作台會先確認 llama-server 已啟動；遠端或 OpenCode 模式不需要本地 server。
+本地翻譯模式下，工作台會先確認翻譯用 `llama-server` 已啟動；遠端 API 模式不需要本地翻譯 server。若同時使用 **Qwen3-ASR API** 與 **本地翻譯 `llama-server`** 且佇列含影音檔，兩者不能指向同一個本機連接埠（例如不可同時連 `127.0.0.1:8080`），請將 ASR 端點開在獨立連接埠（例如 `8081`），否則啟動前會主動提示連接埠衝突。
 
 管線開始前會做一次 preflight。本地 server 若仍在載入模型（503）或暫時連不上，會在大約 120 秒內顯示「Waiting for llama-server」並重試；準備好就自動繼續。
 
-Stop 會取消目前轉錄；翻譯期間則會在目前的 HTTP request 返回後停止，不發布未完成輸出。
+Stop 會取消目前轉錄（API 模式會立即關閉進行中的 HTTP client）；翻譯期間則會在目前的 HTTP request 返回後停止，不發布未完成輸出。
 
 ---
 
@@ -359,25 +392,6 @@ Stop 會取消目前轉錄；翻譯期間則會在目前的 HTTP request 返回�
 
 遠端 provider 不一定支援 llama.cpp 專屬的 `chat_template_kwargs` 或 strict JSON Schema。Story Context 分析會對遠端停用這些控制；若 provider 仍拒絕參數，會移除控制後重試一次。
 
-### 5.3 OpenCode CLI
-
-OpenCode 模式每個檔案啟動一個 CLI session，適合不想另外開 server 的使用者。
-
-需求：
-
-- 已安裝 OpenCode CLI 並完成模型登入。
-- 模型格式為 `provider/model`，可加 `#variant`。
-- Windows 上若是 pnpm 的 `.cmd` wrapper，程式會嘗試解析到實際 `.exe`。
-
-流程：
-
-- 完整來源以 stdin 交給 CLI。
-- 模型一次輸出整份候選譯文與 completion manifest。
-- 程式本地驗證 SRT ID、時間軸、數量、來源未變更與 manifest。
-- 驗證失敗不寫出任何輸出。
-
-OpenCode 不支援單獨的「兩步」或批次調參；相關控制項會停用。
-
 ---
 
 ## 6. 輸出與資料位置
@@ -441,9 +455,9 @@ downloads/                  # 網址音訊與逐字稿預設輸出
 | --- | --- |
 | `server` | port、host、GPU layers、context、batch、parallel、KV cache、FlashAttention、DFlash |
 | `paths` | base/runtime/model 目錄、`llama-server`、FFmpeg、ffprobe |
-| `whisper` | CLI、模型目錄、語言、threads、長音訊分段、略過既有 SRT、下載目錄 |
+| `whisper` | 轉錄引擎（`backend`: `whisper_cli`／`qwen3_asr_api`）、CLI、模型目錄、語言、threads、長音訊分段、略過既有 SRT、下載目錄，以及 `qwen3_asr` API 設定（含 `api_key_env`，絕不存明文金鑰） |
 | `ui` | 主題、reduce motion、最後模型／語言、context mode、生成參數 |
-| `llm` | `local`／`remote`／`opencode`、active profile、profiles、OpenCode 設定 |
+| `llm` | `local`／`remote`、active profile、profiles 設定 |
 | `pipeline` | 管線語言、目標語言、覆寫選項 |
 | `models` / `whisper_models` | registry 掃描結果 |
 
@@ -462,21 +476,12 @@ downloads/                  # 網址音訊與逐字稿預設輸出
 
 ### Run Snapshot
 
-翻譯開始時會凍結：
-
-- 檔案清單。
-- 目標語言。
-- 覆寫選項。
-- 模型／端點。
-- 翻譯模式。
-- 要求 workers。
-- 生成參數。
-
-執行中切換分頁、修改 Tk 變數或重選 profile 只會影響下一輪。
+轉錄與翻譯開始時會於 UI 執行緒凍結該輪設定（轉錄引擎、API 端點／模型／金鑰與分段參數、檔案清單、目標語言、覆寫選項、翻譯模型／端點、翻譯模式、要求 workers 與生成參數）。執行中切換分頁、修改 Tk 變數或重選 profile 只會影響下一輪。
 
 ### 取消
 
-- Whisper：取消會終止目前外部 process，清理暫存 workspace。
+- 轉錄（`whisper.cpp`）：取消會終止目前外部 process，清理暫存 workspace。
+- 轉錄（`Qwen3-ASR API`）：取消會立即關閉擁有的 HTTP client 中斷進行中的請求，並清理暫存 WAV／FLAC 分段檔。
 - 翻譯：在 request 邊界停止；已送出的同步 HTTP 請求需等待返回或 timeout。
 - 管線：轉錄與翻譯共用 Stop；翻譯期間在目前 request 返回後停止。
 - 漫畫：停止派發新頁，等待在途 HTTP 返回，再還原原本的 server。
@@ -520,12 +525,15 @@ downloads/                  # 網址音訊與逐字稿預設輸出
 | 長音訊尾段失敗 | 分段邊界 | 已會把 <5 秒尾段併回前段；仍失敗請看 chunk 日誌 |
 | 網址下載失敗 | URL 是否單一影片、是否直播／播放清單 | 只支援單一影片；更新 `yt-dlp[default]` |
 | YouTube 需要 JS runtime | Deno／Node 是否在 PATH | 安裝 Deno 或 Node 後重啟程式 |
-| OpenCode 找不到 CLI | executable 路徑、模型登入、`provider/model` | 按「檢查 CLI」；確認已完成登入 |
-| OpenCode 沒有輸出 | session 是否 `succeeded`、manifest、ID／時間軸 | 程式會拒絕不完整輸出；看日誌與 session export |
 | 漫畫無法開始 | output 目錄、device、mmproj、模型 | 補齊欄位；確定 mmproj 與 OCR 模型同版本 |
 | 漫畫個別頁 failed | 圖片是否存在／過大 | 修復或移除該頁；其他頁會繼續 |
 | 漫畫 checkpoint 損壞 | JSON checksum | 先備份再移除該 checkpoint，重新跑；程式不自行刪除 |
 | 關閉程式後仍有程序 | 是否為舊版或外部啟動 | 本版會在關閉時停止 managed server；外部程序不受管理 |
+| Qwen3-ASR 連接埠衝突 | 本地翻譯與 ASR API 共用同一個本機埠（如 `8080`） | 將 ASR 端點改用不同連接埠（如 `8081`），或改用遠端 API 翻譯 |
+| 端點未回傳時間軸 | `llama-server` 僅支援 `json` 或伺服器未掛 ForcedAligner | 時間軸模式改用「自動偵測」或「強制 FFmpeg 靜音切段」產生 SRT |
+| ASR API 401／找不到金鑰 | `API Key 變數` 名稱或環境變數值／`Session Key` | 本機端點請清空變數名稱；遠端端點請設定環境變數或輸入 Session Key |
+| 靜音切段過碎或未切分 | 背景音量或長對話無明顯停頓 | 打開「進階 API 與靜音切段設定」微調靜音門檻（dB）、最短靜音與單句上限 |
+| ASR API 連線失敗 | 端點位址、伺服器狀態或系統 Proxy | 按「測試連線」確認 `/models` 或 `/health`；本機 loopback 已自動略過系統 Proxy |
 
 ---
 
@@ -545,6 +553,7 @@ python -m pytest -q --no-cov
 
 ```bash
 python -m pytest tests/translation -q --no-cov
+python -m pytest tests/test_asr_target.py tests/test_qwen3_asr_adapter.py tests/test_qwen3_asr_ui_and_pipeline.py -q --no-cov
 python -m pytest tests/test_desktop_ui.py -q --no-cov
 python -m pytest tests/utils/test_srt_parser.py -q --no-cov
 ```
@@ -572,8 +581,7 @@ python tools/preview_ui.py --audit
 - TXT 是整份文件一次 request；超過 context window 會拒絕，不支援無上限長文件。
 - 來源語言選單目前不作為字幕翻譯 prompt 的明確來源語言。
 - 網址下載不支援播放清單、直播、cookies／登入。
-- Whisper 只使用 whisper.cpp 的 GGML `.bin` 模型。
+- Whisper 本機模式只使用 whisper.cpp 的 GGML `.bin` 模型；Qwen3-ASR API 模式需連線至獨立啟動的 `/v1/audio/transcriptions` 伺服器（例如 Vulkan `llama-server` 載入 `Qwen3-ASR-GGUF` + `--mmproj`），若端點不提供時間軸則依賴 FFmpeg 靜音切段產生 SRT。Intel iGPU／AMD GPU Vulkan 的真實 Qwen3-ASR 辨識品質與效能仍需依各自實機驅動與模型實測。
 - 漫畫 Beta 不支援 PDF／CBZ、氣泡偵測、消字、嵌字或輸出翻譯後圖片。
 - 漫畫品質與 Vulkan backend 仍需真機與人工驗收；mock 測試不代表品質。
-- OpenCode 每個檔案一個 CLI session；大批次是否能放入模型 context 取決於 CLI／模型。
 - 遠端 API 的參數支援度依 provider 而異；Story 模式會停用 llama 專屬控制並嘗試降級。

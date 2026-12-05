@@ -17,7 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
-from llm_target import MODE_REMOTE, MODE_OPENCODE, LLMTarget
+from llm_target import MODE_REMOTE, LLMTarget
 from translation.server_probe import (
     ServerInfo,
     clamp_workers,
@@ -78,8 +78,6 @@ def plan_for_target(target: LLMTarget, requested_workers: int) -> PreflightPlan:
     configured or it is not, and connection failures belong to the
     OpenAI-compatible client, not to a probe guessing at llama.cpp semantics.
     """
-    if target.mode == MODE_OPENCODE:
-        return _plan_opencode(target, requested_workers)
     if target.mode == MODE_REMOTE:
         return _plan_remote(target, requested_workers)
     return run_preflight(target.api_url, requested_workers)
@@ -120,14 +118,3 @@ def _plan_remote(target: LLMTarget, requested_workers: int) -> PreflightPlan:
     )
 
 
-
-def _plan_opencode(target: LLMTarget, requested_workers: int) -> PreflightPlan:
-    from translation.opencode_session import inspect_cli
-    try:
-        version = inspect_cli(target)
-        return PreflightPlan(True, 1, ServerInfo(reachable=True),
-                             note=f'{version}：每個檔案一個 CLI session，讀檔、翻譯及寫出候選結果。')
-    except Exception as error:
-        detail = str(error) if isinstance(error, (ValueError, RuntimeError)) else type(error).__name__
-        return PreflightPlan(False, 1, ServerInfo(reachable=False, error=detail),
-                             note=f'OpenCode CLI 檢查失敗：{detail}')

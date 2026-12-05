@@ -154,7 +154,7 @@ class LlamaManager(LogMixin):
             return
 
         # Give the cancellation paths a bounded chance to terminate their
-        # ffmpeg/whisper/OpenCode children. Without pumping Tk, the daemon
+        # ffmpeg/whisper children. Without pumping Tk, the daemon
         # workers would be killed at process exit and could leave children
         # behind.
         deadline = time.monotonic() + 3.0

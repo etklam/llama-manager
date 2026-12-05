@@ -63,6 +63,6 @@ verification-reports/
 docs/*
 !docs/manga-ocr-vulkan.md
 
-# OpenCode integration documentation
-!docs/opencode-translation-plan.md
-!docs/opencode-translation.md
+
+# Qwen3-ASR integration documentation
+!docs/qwen3-asr-api.md
