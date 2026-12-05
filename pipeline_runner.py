@@ -17,7 +17,9 @@ from translation.opencode_session import OpenCodeFileTranslator
 from translation.transport import FatalProviderError, ProviderUnavailableError
 from translation.preflight import PreflightPlan, plan_for_target, run_preflight
 from utils.atomic_io import CommitGate, atomic_write_text
-from utils.srt_parser import parse_srt_from_file, generate_srt_from_list, output_path_for
+from utils.srt_parser import (
+    parse_srt_from_file, generate_srt_from_list, output_path_for, read_text_auto,
+)
 from config_manager import ConfigManager
 
 from constants import SUPPORTED_MEDIA
@@ -410,7 +412,7 @@ class PipelineRunner:
             # generation, or per-cue recovery.
             if config['context_mode'] == 'story':
                 self._on_progress("全文理解翻譯只適用於 SRT；TXT 使用標準翻譯")
-            text = source.read_text(encoding='utf-8')
+            text = read_text_auto(source)
             self._on_progress(f"Translating text file ({len(text)} chars): {source.name}")
             translated = translator.translate_full_text(
                 text, target_lang,

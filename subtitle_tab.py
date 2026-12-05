@@ -11,7 +11,9 @@ from pathlib import Path
 from typing import Optional
 
 from utils.atomic_io import CommitGate, atomic_write_text
-from utils.srt_parser import parse_srt_from_file, generate_srt_from_list, output_path_for
+from utils.srt_parser import (
+    parse_srt_from_file, generate_srt_from_list, output_path_for, read_text_auto,
+)
 from translation.local_llm_translator import LocalLLMTranslator
 from translation.translator_factory import create_translator
 from translation.opencode_session import OpenCodeFileTranslator
@@ -780,7 +782,7 @@ class SubtitleTranslationTab(LogMixin, ttk.Frame):
                 self._log("WARNING", f"Cancelled before commit: {filepath.name}")
                 return
         elif ext == '.txt':
-            text = filepath.read_text(encoding='utf-8')
+            text = read_text_auto(filepath)
             self._log("INFO", f"Text file, {len(text)} chars")
             if translator.context_mode == 'story':
                 self._log("INFO", "全文理解翻譯只適用於 SRT；TXT 使用標準翻譯")

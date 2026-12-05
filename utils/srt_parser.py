@@ -317,6 +317,26 @@ def parse_srt_from_string(srt_string: str) -> List[Cue]:
     return srt_list
 
 
+def decode_text_bytes(data: bytes) -> str:
+    """Decode a subtitle/text file with the app's encoding fallback order."""
+    for encoding in ('utf-8-sig', 'gbk'):
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return data.decode('utf-8', errors='ignore')
+
+
+def read_text_auto(path) -> str:
+    """Read a small text file, falling back from UTF-8 to GBK.
+
+    The GUI accepts subtitles produced by tools that default to either
+    encoding; using one shared helper keeps SRT, TXT and OpenCode inputs from
+    disagreeing about which files are readable.
+    """
+    return decode_text_bytes(Path(path).read_bytes())
+
+
 def parse_srt_from_file(srt_file: str) -> List[Cue]:
     """
     Parse SRT content from a file.
@@ -338,22 +358,7 @@ def parse_srt_from_file(srt_file: str) -> List[Cue]:
     if not file_path.exists():
         raise FileNotFoundError(f"SRT file not found: {srt_file}")
 
-    content = ""
-
-    # utf-8-sig accepts plain UTF-8 and strips a BOM if present.
-    for encoding in ('utf-8-sig', 'gbk'):
-        try:
-            with open(file_path, 'r', encoding=encoding) as f:
-                content = f.read().strip()
-            break
-        except UnicodeDecodeError:
-            continue
-    else:
-        # Last resort: keep what is decodable rather than failing the file.
-        with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-            content = f.read().strip()
-
-    return parse_srt_from_string(content)
+    return parse_srt_from_string(read_text_auto(file_path).strip())
 
 
 def generate_srt_from_list(subtitle_list: List[Cue]) -> str:

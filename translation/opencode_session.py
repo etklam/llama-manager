@@ -23,6 +23,7 @@ import uuid
 import psutil
 
 from constants import TARGET_LANGUAGES
+from utils.srt_parser import decode_text_bytes
 from translation.local_llm_translator import TranslationCancelledError, TranslationIncompleteError
 from translation.transport import FatalProviderError, ProviderUnavailableError
 
@@ -156,7 +157,7 @@ class OpenCodeFileTranslator:
         if suffix not in ('.srt', '.txt'):
             raise ValueError('OpenCode 支援 SRT／TXT 檔案。')
         source_bytes = source_path.read_bytes()
-        source = source_bytes.decode('utf-8-sig').replace('\r\n', '\n')
+        source = decode_text_bytes(source_bytes).replace('\r\n', '\n')
         if not source.strip():
             raise ValueError('來源檔案是空白。')
         if suffix == '.srt':
