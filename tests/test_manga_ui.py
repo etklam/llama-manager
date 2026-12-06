@@ -111,9 +111,10 @@ def test_manga_page_start_builds_snapshot_and_poll_ignores_stale_run_id(qt_app, 
     captured_snapshots = []
 
     class _FakeRunner:
-        def __init__(self, server, snapshot, notify):
+        def __init__(self, server, snapshot, notify, shutdown_check=None):
             captured_snapshots.append(snapshot)
             self.notify = notify
+            self.shutdown_check = shutdown_check
             self.cancelled = False
 
         def cancel(self):

@@ -1,5 +1,6 @@
 {
   "server": {
+    "backend": "llama_cpp",
     "port": 8080,
     "host": "127.0.0.1",
     "gpu_layers": 99,
@@ -16,13 +17,25 @@
     "dflash_n_max": 6,
     "dflash_gpu_layers": "all",
     "dflash_device": "Vulkan0",
-    "mmproj_path": ""
+    "mmproj_path": "",
+    "inferzero": {
+      "gpus": 1,
+      "fit": "auto",
+      "budget_gb": 0.0,
+      "fast": false,
+      "npu": "",
+      "expert_cache_gb": 0.0,
+      "prefix_cache_gb": 0.0,
+      "no_prefix_cache": false,
+      "extra_args": []
+    }
   },
   "paths": {
     "base_dir": "",
     "runtime_dir": "",
     "model_dir": "",
     "server_exe": "",
+    "inferzero_exe": "",
     "ffmpeg": "",
     "ffprobe": ""
   },
@@ -39,6 +52,7 @@
     "max_workers": 3
   },
   "asr_server": {
+    "backend": "",
     "port": 8081,
     "host": "127.0.0.1",
     "model_path": "",
@@ -49,6 +63,8 @@
     "batch_size": 512,
     "flash_attn": true,
     "model_alias": "qwen3-asr",
+    "asr_slots": 1,
+    "inferzero_extra_args": [],
     "mode": "local_server"
   },
   "translation": {
@@ -66,6 +82,7 @@
     "chunk_long_audio": false,
     "download_dir": "",
     "backend": "whisper_cli",
+    "output_format": "srt",
     "qwen3_asr": {
       "base_url": "http://127.0.0.1:8081/v1",
       "model": "qwen3-asr",

@@ -20,6 +20,12 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
+from server_backend import (
+    BACKEND_LLAMA_CPP,
+    current_server_backend,
+    display_name,
+)
+
 MODE_LOCAL = 'local'
 MODE_REMOTE = 'remote'
 MODES = (MODE_LOCAL, MODE_REMOTE)
@@ -86,6 +92,8 @@ class LLMTarget:
     api_url: str
     model: str
     api_key: str = ''
+    # Local engine id ("llama_cpp" / "inferzero"); "remote" for profiles.
+    backend: str = BACKEND_LLAMA_CPP
     proxy: Optional[str] = None
     max_workers: int = 3
     key_env: str = ''
@@ -239,13 +247,15 @@ def _local_target(cm, get_port: Callable[[], int],
         max_workers = max(1, min(MAX_WORKERS, int(_get(cm, 'ui.max_workers', 3))))
     except (TypeError, ValueError):
         max_workers = 3
+    backend = current_server_backend(cm)
     return LLMTarget(
         mode=MODE_LOCAL,
-        name='llama-server (local)',
+        name=f'{display_name(backend)} (local)',
         api_url=api_url_for_port(
             get_port(), _get(cm, 'server.host', 'localhost')),
         model=(get_model() or ''),
         max_workers=max_workers,
+        backend=backend,
     )
 
 
@@ -290,6 +300,7 @@ def _remote_target(cm) -> LLMTarget:
         proxy=(profile.get('proxy') or '').strip() or None,
         max_workers=max_workers,
         key_env=api_key_env,
+        backend='remote',
     )
 
 

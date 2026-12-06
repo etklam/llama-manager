@@ -74,6 +74,24 @@ def decide(
     return ChunkPlan(False, effective_chunk, 1)
 
 
+def chunk_window(
+    plan: ChunkPlan, duration_seconds: float, index: int
+) -> tuple[float, float]:
+    """Return ``(start_seconds, duration_seconds)`` for one chunk of ``plan``.
+
+    Every chunk but the last is exactly ``plan.chunk_seconds`` long; the last
+    one runs to the end of the media. ``decide`` merges a rounding-artifact
+    final chunk into the previous one by lowering ``chunk_count``, so the last
+    window can be up to ``MIN_FINAL_CHUNK_SECONDS`` longer than
+    ``chunk_seconds``. Executors must ask for this window instead of rendering
+    a fixed size for every index, or the merged tail is never transcribed.
+    """
+    start = index * plan.chunk_seconds
+    if index == plan.chunk_count - 1:
+        return start, max(0.0, float(duration_seconds) - start)
+    return start, plan.chunk_seconds
+
+
 def chunking_enabled(config_manager: ConfigManager) -> bool:
     """Read the chunking flag from config; off when it was never set."""
     return bool(config_manager.get(CONFIG_KEY, False))

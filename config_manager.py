@@ -20,12 +20,16 @@ from asr_target import (
     UPLOAD_FORMATS,
     default_qwen3_asr_dict,
 )
+from server_backend import DEFAULT_BACKEND, FIT_MODES, NPU_MODES, SERVER_BACKENDS
 from utils.atomic_io import atomic_write_text
 
 
 # Default configuration structure
 DEFAULT_CONFIG = {
     'server': {
+        # 'llama_cpp' | 'inferzero'. Per-machine: each config.json names the
+        # local engine that machine runs. Default keeps the historical path.
+        'backend': DEFAULT_BACKEND,
         'port': 8080,
         'host': '127.0.0.1',
         'gpu_layers': 99,
@@ -42,7 +46,19 @@ DEFAULT_CONFIG = {
         'dflash_n_max': 6,
         'dflash_gpu_layers': 'all',
         'dflash_device': 'Vulkan0',
-        'mmproj_path': ''
+        'mmproj_path': '',
+        # inferzero-only switches. llama.cpp ignores them.
+        'inferzero': {
+            'gpus': 1,
+            'fit': 'auto',
+            'budget_gb': 0.0,
+            'fast': False,
+            'npu': '',
+            'expert_cache_gb': 0.0,
+            'prefix_cache_gb': 0.0,
+            'no_prefix_cache': False,
+            'extra_args': [],
+        },
     },
     # Where the llama.cpp build and models live. These were literals in
     # llama_manager.__init__ ("D:\\AI\\llama\\llama.cpp"), which meant the one
@@ -54,6 +70,7 @@ DEFAULT_CONFIG = {
         'runtime_dir': '',
         'model_dir': '',
         'server_exe': '',
+        'inferzero_exe': '',
         'ffmpeg': '',
         'ffprobe': '',
     },
@@ -73,6 +90,8 @@ DEFAULT_CONFIG = {
         'context_mode': 'none'
     },
     'asr_server': {
+        # '' follows server.backend; 'llama_cpp' | 'inferzero' overrides it.
+        'backend': '',
         'port': 8081,
         'host': '127.0.0.1',
         'model_path': '',
@@ -83,6 +102,8 @@ DEFAULT_CONFIG = {
         'batch_size': 512,
         'flash_attn': True,
         'model_alias': 'qwen3-asr',
+        'asr_slots': 1,
+        'inferzero_extra_args': [],
         'mode': 'local_server',
     },
     'translation': {
@@ -100,6 +121,7 @@ DEFAULT_CONFIG = {
         'chunk_long_audio': False,
         'download_dir': '',
         'backend': 'whisper_cli',
+        'output_format': 'srt',
         'qwen3_asr': default_qwen3_asr_dict(),
     },
     # Where translation LLM requests go. `local` is the llama-server this app
@@ -359,6 +381,8 @@ class ConfigManager:
         # Validate required sections exist
         if 'server' not in self._config:
             errors.append("Missing required section: 'server'")
+        elif not isinstance(self._config['server'], dict):
+            errors.append("'server' must be an object")
         else:
             server_config = self._config['server']
 
@@ -376,29 +400,70 @@ class ConfigManager:
             if 'host' in server_config and not isinstance(server_config['host'], str):
                 errors.append(f"'server.host' must be a string, got {type(server_config['host']).__name__}")
 
+            # Validate the local engine selection.
+            if server_config.get('backend', DEFAULT_BACKEND) not in SERVER_BACKENDS:
+                errors.append(
+                    f"'server.backend' must be one of {', '.join(SERVER_BACKENDS)}")
+            inf = server_config.get('inferzero', {})
+            if not isinstance(inf, dict):
+                errors.append("'server.inferzero' must be an object")
+            else:
+                gpus = inf.get('gpus', 1)
+                if isinstance(gpus, bool) or not isinstance(gpus, int) or not (1 <= gpus <= 64):
+                    errors.append(f"'server.inferzero.gpus' must be an integer 1-64, got {gpus!r}")
+                if inf.get('fit', 'auto') not in FIT_MODES:
+                    errors.append(
+                        f"'server.inferzero.fit' must be one of {', '.join(FIT_MODES)}")
+                if inf.get('npu', '') not in NPU_MODES:
+                    errors.append(
+                        f"'server.inferzero.npu' must be one of {', '.join(repr(m) for m in NPU_MODES)}")
+                for key in ('budget_gb', 'expert_cache_gb', 'prefix_cache_gb'):
+                    value = inf.get(key, 0.0)
+                    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+                        errors.append(
+                            f"'server.inferzero.{key}' must be a non-negative number, got {value!r}")
+                for key in ('fast', 'no_prefix_cache'):
+                    if key in inf and not isinstance(inf[key], bool):
+                        errors.append(
+                            f"'server.inferzero.{key}' must be a boolean, got {type(inf[key]).__name__}")
+                extra = inf.get('extra_args', [])
+                if not isinstance(extra, list) or not all(isinstance(item, str) for item in extra):
+                    errors.append("'server.inferzero.extra_args' must be a list of strings")
+
+        if 'paths' in self._config:
+            paths = self._config['paths']
+            if not isinstance(paths, dict):
+                errors.append("'paths' must be an object")
+            elif 'inferzero_exe' in paths and not isinstance(paths['inferzero_exe'], str):
+                errors.append(
+                    f"'paths.inferzero_exe' must be a string, got {type(paths['inferzero_exe']).__name__}")
+
         # Validate ui section if it exists
         if 'ui' in self._config:
             ui_config = self._config['ui']
+            if not isinstance(ui_config, dict):
+                errors.append("'ui' must be an object")
+                ui_config = None
 
             # Validate ui.auto_scroll is boolean if present
-            if 'auto_scroll' in ui_config:
+            if ui_config is not None and 'auto_scroll' in ui_config:
                 if not isinstance(ui_config['auto_scroll'], bool):
                     errors.append(f"'ui.auto_scroll' must be a boolean, got {type(ui_config['auto_scroll']).__name__}")
-            if ui_config.get('context_mode', 'none') not in ('none', 'story'):
+            if ui_config is not None and ui_config.get('context_mode', 'none') not in ('none', 'story'):
                 errors.append("'ui.context_mode' must be 'none' or 'story'")
-            if ui_config.get('theme', 'dark') not in ('dark', 'light'):
+            if ui_config is not None and ui_config.get('theme', 'dark') not in ('dark', 'light'):
                 errors.append("'ui.theme' must be 'dark' or 'light'")
-            if 'reduce_motion' in ui_config:
+            if ui_config is not None and 'reduce_motion' in ui_config:
                 if not isinstance(ui_config['reduce_motion'], bool):
                     errors.append(
                         "'ui.reduce_motion' must be a boolean, got "
                         f"{type(ui_config['reduce_motion']).__name__}")
-            if 'notify_on_complete' in ui_config:
+            if ui_config is not None and 'notify_on_complete' in ui_config:
                 if not isinstance(ui_config['notify_on_complete'], bool):
                     errors.append(
                         "'ui.notify_on_complete' must be a boolean, got "
                         f"{type(ui_config['notify_on_complete']).__name__}")
-            if 'font_scale' in ui_config:
+            if ui_config is not None and 'font_scale' in ui_config:
                 scale = ui_config['font_scale']
                 if isinstance(scale, bool) or not isinstance(scale, (int, float)):
                     errors.append(
@@ -428,6 +493,18 @@ class ConfigManager:
                     errors.append(
                         "'asr_server.mode' must be 'local_server', 'external_api' or 'whisper_cli'"
                     )
+                asr_backend = asr_srv.get('backend', '')
+                if asr_backend not in ('', *SERVER_BACKENDS):
+                    errors.append(
+                        f"'asr_server.backend' must be '', one of {', '.join(SERVER_BACKENDS)}")
+                asr_slots = asr_srv.get('asr_slots', 1)
+                if isinstance(asr_slots, bool) or not isinstance(asr_slots, int) or not (1 <= asr_slots <= 4):
+                    errors.append(
+                        f"'asr_server.asr_slots' must be an integer 1-4, got {asr_slots!r}")
+                asr_extra = asr_srv.get('inferzero_extra_args', [])
+                if not isinstance(asr_extra, list) or not all(isinstance(item, str) for item in asr_extra):
+                    errors.append(
+                        "'asr_server.inferzero_extra_args' must be a list of strings")
 
         # Validate translation section if it exists
         if 'translation' in self._config:
@@ -448,6 +525,8 @@ class ConfigManager:
                     errors.append(
                         f"'whisper.backend' must be one of {', '.join(ASR_BACKENDS)}"
                     )
+                if whisper_config.get('output_format', 'srt') not in ('srt', 'txt'):
+                    errors.append("'whisper.output_format' must be 'srt' or 'txt'")
                 if 'qwen3_asr' in whisper_config:
                     qwen_cfg = whisper_config['qwen3_asr']
                     if not isinstance(qwen_cfg, dict):

@@ -12,6 +12,15 @@
 | **`qwen3-asr.cpp` HTTP server（含 ForcedAligner）** | 端點原生時間軸 | 若啟用對齊模型，可直接回傳 `verbose_json` 或 `srt`。 |
 | **`qwen-asr-serve` / vLLM / ForcedAligner Wrapper** | 視是否掛載 `Qwen3-ForcedAligner-0.6B` | 有對齊器時直接輸出 `verbose_json`（`segments`／`words`）或 `srt`；裸跑僅回純文字時，本程式會自動切換為 FFmpeg 靜音切段。 |
 | **標準 OpenAI Whisper API / `faster-whisper-server` / Groq** | 端點原生時間軸 | 支援 `verbose_json` 與 `srt` 分段合併。 |
+| **inferzero `serverz`（Intel Level Zero）** | 段落級（無字級時間） | Qwen3-ASR 以每段最多 240 秒、切在停頓點的方式回傳 `segments`；`srt` 會在段內平均分配時間。**TXT 模式**不需要時間軸，適合用 inferzero；**SRT 模式**建議改用 whisper.cpp。 |
+
+### 輸出格式路由（本程式）
+
+| 輸出格式 | 引擎 | 行為 |
+| --- | --- | --- |
+| **SRT** | whisper.cpp | 強制使用 `whisper-cli`，取得準確時間軸 |
+| **TXT** | Qwen3-ASR API（inferzero 或 llama.cpp） | 只請求 `response_format=json`，串接文字寫入 `.txt`；不產 SRT、不做靜音切段 |
+| TXT，但 Qwen3-ASR 未設定 | whisper.cpp | 內部先產 SRT，再只輸出 `.txt` |
 
 ---
 

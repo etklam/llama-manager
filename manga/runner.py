@@ -35,8 +35,12 @@ class RunSnapshot:
 
 
 class MangaRunner:
-    def __init__(self, server, snapshot, notify=lambda event: None):
+    def __init__(self, server, snapshot, notify=lambda event: None,
+                 shutdown_check=lambda: False):
         self.server, self.snapshot, self.notify = server, snapshot, notify
+        # True once the application is closing: restoring the pre-run server
+        # then would resurrect a process after shutdown force-stopped it.
+        self.shutdown_check = shutdown_check
         self.gate = CommitGate()
         self.report = {'status': 'running', 'runtime': {}, 'stages': [], 'restore_error': None,
                        'gpu_driver': 'unknown', 'quality': 'NOT RUN', 'failures': 0}
@@ -270,7 +274,7 @@ class MangaRunner:
                         store.manifest['status'] == 'completed' for store in stores) else 'partial'
                 finally:
                     self.close_client()
-                    if touched:
+                    if touched and not self.shutdown_check():
                         try:
                             self.server.stop()
                             if previous:

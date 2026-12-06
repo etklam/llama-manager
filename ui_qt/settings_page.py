@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSlider,
@@ -55,6 +56,14 @@ from asr_target import (
     set_asr_backend,
 )
 from config_helpers import set_config_values
+from server_backend import (
+    BACKEND_INFERZERO,
+    BACKEND_LLAMA_CPP,
+    current_asr_local_backend,
+    current_server_backend,
+    set_asr_local_backend,
+    set_server_backend,
+)
 from llm_target import (
     SESSION_KEYS,
     delete_profile,
@@ -410,7 +419,7 @@ class SettingsPage(QWidget):
         vl.setSpacing(12)
 
         # Tool cards grid (2x2)
-        tools_card = CardFrame("外部執行檔", "留空可自動偵測 PATH 或預設工具目錄；點擊「檢查」會實際執行 --version 探測。")
+        tools_card = CardFrame("外部執行檔", "留空可自動偵測 PATH 或預設工具目錄；點擊「檢查」會實際執行該工具的探測命令。")
         tg = QGridLayout()
         tg.setHorizontalSpacing(12)
         tg.setVerticalSpacing(10)
@@ -418,7 +427,8 @@ class SettingsPage(QWidget):
         self._tool_edits: Dict[str, QLineEdit] = {}
         self._tool_badges: Dict[str, tuple] = {}
         labels = {
-            "llama-server": "llama-server（LLM / ASR / 漫畫）",
+            "llama-server": "llama-server（llama.cpp LLM / ASR / 漫畫）",
+            "inferzero": "inferzero / serverz（Intel GPU LLM / ASR）",
             "whisper-cli": "whisper-cli（本機語音轉錄）",
             "ffmpeg": "FFmpeg（影音轉碼與靜音切段）",
             "ffprobe": "ffprobe（媒體長度探測）",
@@ -492,8 +502,29 @@ class SettingsPage(QWidget):
         vl.setContentsMargins(14, 14, 14, 14)
         vl.setSpacing(12)
 
+        engine_card = CardFrame(
+            "本機 LLM 引擎",
+            "每台機器擇一；切換後需重新啟動 LLM 伺服器。",
+        )
+        engine_row = QHBoxLayout()
+        self._llm_backend_seg = SegmentedControl(
+            (
+                (BACKEND_LLAMA_CPP, "llama.cpp Vulkan"),
+                (BACKEND_INFERZERO, "inferzero"),
+            ),
+            initial=current_server_backend(self._config),
+            parent=engine_card,
+        )
+        self._llm_backend_seg.value_changed.connect(self._on_llm_backend_changed)
+        engine_row.addWidget(self._llm_backend_seg)
+        engine_row.addStretch(1)
+        engine_card.body_layout.addLayout(engine_row)
+        self._llm_engine_hint = role_label("", "micro", True)
+        engine_card.body_layout.addWidget(self._llm_engine_hint)
+        vl.addWidget(engine_card)
+
         local_card = CardFrame(
-            "本地 llama-server 效能與進階參數",
+            "本地 LLM 效能與進階參數",
             "套用變更後將於下次啟動或重啟 LLM 伺服器時生效。",
         )
         g = QGridLayout()
@@ -562,6 +593,7 @@ class SettingsPage(QWidget):
         df_br.setProperty("variant", "ghost")
         df_br.clicked.connect(lambda: self._browse_gguf_into(self._dflash_path_edit, "選擇 DFlash Draft 模型"))
         dg.addWidget(df_br, 1, 2)
+        self._dflash_btn = df_br
 
         dg.addWidget(role_label("N max", "muted"), 2, 0)
         self._dflash_nmax_spin = QSpinBox(self._dflash_sec)
@@ -576,9 +608,63 @@ class SettingsPage(QWidget):
         mm_br.setProperty("variant", "ghost")
         mm_br.clicked.connect(lambda: self._browse_gguf_into(self._srv_mmproj_edit, "選擇 mmproj 模型"))
         dg.addWidget(mm_br, 3, 2)
+        self._srv_mmproj_btn = mm_br
         dg.setColumnStretch(1, 1)
         self._dflash_sec.body_layout.addLayout(dg)
         local_card.body_layout.addWidget(self._dflash_sec)
+
+        self._inferzero_card = CardFrame(
+            "inferzero 進階參數",
+            "只對 inferzero 生效；llama.cpp 會忽略這些設定。",
+        )
+        ig = QGridLayout()
+        ig.setHorizontalSpacing(12)
+        ig.setVerticalSpacing(8)
+        ig.addWidget(role_label("GPU 數量 (--gpus)", "muted"), 0, 0)
+        self._inf_gpus_spin = QSpinBox(self._inferzero_card)
+        self._inf_gpus_spin.setRange(1, 64)
+        ig.addWidget(self._inf_gpus_spin, 0, 1)
+        ig.addWidget(role_label("記憶體策略 (--fit)", "muted"), 0, 2)
+        self._inf_fit_combo = QComboBox(self._inferzero_card)
+        for code in ("auto", "speed", "context", "weights"):
+            self._inf_fit_combo.addItem(code, code)
+        ig.addWidget(self._inf_fit_combo, 0, 3)
+
+        ig.addWidget(role_label("預算 GiB (--budget)", "muted"), 1, 0)
+        self._inf_budget_edit = QLineEdit(self._inferzero_card)
+        self._inf_budget_edit.setProperty("mono", True)
+        self._inf_budget_edit.setPlaceholderText("0 = 不指定（改用 --fit）")
+        ig.addWidget(self._inf_budget_edit, 1, 1)
+        ig.addWidget(role_label("NPU (--npu)", "muted"), 1, 2)
+        self._inf_npu_combo = QComboBox(self._inferzero_card)
+        for label, code in (("跟隨預設", ""), ("on", "on"), ("off", "off"), ("force", "force")):
+            self._inf_npu_combo.addItem(label, code)
+        ig.addWidget(self._inf_npu_combo, 1, 3)
+
+        ig.addWidget(role_label("Expert cache GiB", "muted"), 2, 0)
+        self._inf_expert_edit = QLineEdit(self._inferzero_card)
+        self._inf_expert_edit.setProperty("mono", True)
+        ig.addWidget(self._inf_expert_edit, 2, 1)
+        ig.addWidget(role_label("Prefix cache GiB", "muted"), 2, 2)
+        self._inf_prefix_edit = QLineEdit(self._inferzero_card)
+        self._inf_prefix_edit.setProperty("mono", True)
+        ig.addWidget(self._inf_prefix_edit, 2, 3)
+
+        self._inf_fast_check = QCheckBox("Fast mode (--fast)", self._inferzero_card)
+        ig.addWidget(self._inf_fast_check, 3, 0, 1, 2)
+        self._inf_no_prefix_check = QCheckBox("停用 prefix cache", self._inferzero_card)
+        ig.addWidget(self._inf_no_prefix_check, 3, 2, 1, 2)
+
+        ig.addWidget(role_label("額外參數", "muted"), 4, 0)
+        self._inf_extra_edit = QPlainTextEdit(self._inferzero_card)
+        self._inf_extra_edit.setProperty("mono", True)
+        self._inf_extra_edit.setPlaceholderText("每行一個參數；未知參數會讓 serverz 直接退出")
+        self._inf_extra_edit.setFixedHeight(64)
+        ig.addWidget(self._inf_extra_edit, 4, 1, 1, 3)
+        ig.setColumnStretch(1, 1)
+        ig.setColumnStretch(3, 1)
+        self._inferzero_card.body_layout.addLayout(ig)
+        vl.addWidget(self._inferzero_card)
 
         srow = QHBoxLayout()
         srow.addStretch(1)
@@ -757,6 +843,26 @@ class SettingsPage(QWidget):
 
         self._asr_srv_fa_check = QCheckBox("FlashAttention (--flash-attn)", asr_srv_card)
         asg.addWidget(self._asr_srv_fa_check, 2, 0, 1, 2)
+
+        asg.addWidget(role_label("ASR 引擎", "muted"), 3, 0)
+        self._asr_srv_backend_seg = SegmentedControl(
+            (
+                ("", "跟隨 LLM"),
+                (BACKEND_LLAMA_CPP, "llama.cpp"),
+                (BACKEND_INFERZERO, "inferzero"),
+            ),
+            initial=str(self._config.get("asr_server.backend", "") or ""),
+            parent=asr_srv_card,
+        )
+        self._asr_srv_backend_seg.value_changed.connect(
+            self._on_asr_srv_backend_changed)
+        asg.addWidget(self._asr_srv_backend_seg, 3, 1, 1, 3)
+
+        asg.addWidget(role_label("ASR slots (inferzero)", "muted"), 4, 0)
+        self._asr_srv_slots_spin = QSpinBox(asr_srv_card)
+        self._asr_srv_slots_spin.setRange(1, 4)
+        asg.addWidget(self._asr_srv_slots_spin, 4, 1)
+
         save_asr_srv_btn = QPushButton("儲存本地 ASR 參數", asr_srv_card)
         save_asr_srv_btn.clicked.connect(self._save_asr_settings)
         asg.addWidget(save_asr_srv_btn, 2, 3, Qt.AlignRight)
@@ -848,10 +954,18 @@ class SettingsPage(QWidget):
 
             self._srv_host_edit.setText(str(self._config.get("server.host", "127.0.0.1")))
             self._srv_ngl_spin.setValue(int(self._config.get("server.gpu_layers", 99)))
-            ctx_val = int(self._config.get("server.context_size", 16384))
+            try:
+                ctx_val = int(self._config.get("server.context_size", 16384))
+            except (TypeError, ValueError):
+                ctx_val = 16384
             idx = self._srv_ctx_combo.findData(ctx_val)
-            if idx >= 0:
-                self._srv_ctx_combo.setCurrentIndex(idx)
+            if idx < 0:
+                # A hand-edited or legacy value outside the preset list must
+                # survive a load/save round trip instead of silently becoming
+                # the combo's first entry (512).
+                self._srv_ctx_combo.addItem(str(ctx_val), ctx_val)
+                idx = self._srv_ctx_combo.count() - 1
+            self._srv_ctx_combo.setCurrentIndex(idx)
             self._srv_batch_spin.setValue(int(self._config.get("server.batch_size", 512)))
             self._srv_parallel_spin.setValue(int(self._config.get("server.parallel", 3)))
             self._srv_kv_k.setCurrentText(str(self._config.get("server.cache_type_k", "q8_0")))
@@ -862,6 +976,37 @@ class SettingsPage(QWidget):
             self._dflash_path_edit.setText(str(self._config.get("server.dflash_model_path", "") or ""))
             self._dflash_nmax_spin.setValue(int(self._config.get("server.dflash_n_max", 6)))
             self._srv_mmproj_edit.setText(str(self._config.get("server.mmproj_path", "") or ""))
+            backend = current_server_backend(self._config)
+            self._llm_backend_seg.set_value(backend)
+            inf = self._config.get("server.inferzero", {})
+            if not isinstance(inf, dict):
+                inf = {}
+            try:
+                gpus = int(inf.get("gpus", 1))
+            except (TypeError, ValueError):
+                gpus = 1
+            self._inf_gpus_spin.setValue(max(1, min(64, gpus)))
+            fit_idx = self._inf_fit_combo.findData(inf.get("fit", "auto"))
+            if fit_idx >= 0:
+                self._inf_fit_combo.setCurrentIndex(fit_idx)
+            npu_idx = self._inf_npu_combo.findData(inf.get("npu", "") or "")
+            if npu_idx >= 0:
+                self._inf_npu_combo.setCurrentIndex(npu_idx)
+            self._inf_budget_edit.setText(str(inf.get("budget_gb", 0.0) or 0))
+            self._inf_expert_edit.setText(str(inf.get("expert_cache_gb", 0.0) or 0))
+            self._inf_prefix_edit.setText(str(inf.get("prefix_cache_gb", 0.0) or 0))
+            self._inf_fast_check.setChecked(bool(inf.get("fast", False)))
+            self._inf_no_prefix_check.setChecked(bool(inf.get("no_prefix_cache", False)))
+            extra = inf.get("extra_args", [])
+            if isinstance(extra, (list, tuple)):
+                # One argument per line: an argument may itself contain spaces
+                # (a Windows path, for example), so whitespace cannot be the
+                # separator without corrupting it.
+                self._inf_extra_edit.setPlainText(
+                    "\n".join(str(item) for item in extra))
+            else:
+                self._inf_extra_edit.setPlainText("")
+            self._apply_llm_backend_visibility(backend)
             self.remote_profiles_widget.reload()
 
             self._asr_backend_seg.set_value(current_asr_backend(self._config))
@@ -892,6 +1037,14 @@ class SettingsPage(QWidget):
             self._asr_srv_ngl_spin.setValue(int(self._config.get("asr_server.gpu_layers", 99)))
             self._asr_srv_ctx_spin.setValue(int(self._config.get("asr_server.context_size", 4096)))
             self._asr_srv_fa_check.setChecked(bool(self._config.get("asr_server.flash_attn", True)))
+            self._asr_srv_backend_seg.set_value(
+                str(self._config.get("asr_server.backend", "") or ""))
+            try:
+                asr_slots = int(self._config.get("asr_server.asr_slots", 1))
+            except (TypeError, ValueError):
+                asr_slots = 1
+            self._asr_srv_slots_spin.setValue(max(1, min(4, asr_slots)))
+            self._apply_asr_backend_visibility()
 
             w_threads = int(self._config.get("whisper.threads", 8))
             self._w_threads_slider.setValue(max(1, min(16, w_threads)))
@@ -926,7 +1079,7 @@ class SettingsPage(QWidget):
         self._tools.set_path(name, val)
         badge, lbl = self._tool_badges[name]
         badge.setText("檢查中…")
-        lbl.setText("執行 --version 探測中…")
+        lbl.setText("執行探測命令…")
 
         def work():
             st = self._tools.check(name, val or None, probe=True)
@@ -978,10 +1131,66 @@ class SettingsPage(QWidget):
         if path:
             edit.setText(path)
 
+    def _on_llm_backend_changed(self, backend: str) -> None:
+        if self._loading:
+            return
+        set_server_backend(self._config, backend)
+        self._apply_llm_backend_visibility(backend)
+        # The ASR engine may follow the LLM engine; keep its controls in sync
+        # even when only the LLM selector was touched.
+        self._apply_asr_backend_visibility()
+        self.settings_changed.emit()
+
+    def _apply_llm_backend_visibility(self, backend: str) -> None:
+        llama = backend != BACKEND_INFERZERO
+        for widget in (
+            self._srv_ngl_spin, self._srv_batch_spin, self._srv_kv_k,
+            self._srv_kv_v, self._srv_flash_check, self._srv_cont_check,
+            self._dflash_enable_check, self._dflash_path_edit,
+            self._dflash_nmax_spin, self._dflash_btn,
+        ):
+            widget.setEnabled(llama)
+        # The multimodal projector is supported by both engines, so its row
+        # stays editable (and visible) even though the DFlash switches around
+        # it are llama.cpp-only.
+        self._srv_mmproj_edit.setEnabled(True)
+        self._srv_mmproj_btn.setEnabled(True)
+        self._inferzero_card.setVisible(not llama)
+        self._llm_engine_hint.setText(
+            "llama.cpp Vulkan：通用 GGUF；KV 快取、FlashAttention 與 DFlash 皆可用。"
+            if llama else
+            "inferzero：僅 Intel GPU；模型限 Qwen3.5/3.6/3.8、Gemma 4、"
+            "DeepSeek-V4.1 Flash 等；KV 快取與 FlashAttention 不適用。"
+        )
+
     def _save_llm_params(self) -> None:
+        def _non_negative(value: str) -> float:
+            try:
+                number = float(value.strip() or 0)
+            except ValueError:
+                return 0.0
+            return number if number > 0 else 0.0
+
+        extra = [
+            line.strip()
+            for line in self._inf_extra_edit.toPlainText().splitlines()
+            if line.strip()
+        ]
         set_config_values(
             self._config,
             {
+                "server.backend": self._llm_backend_seg.value(),
+                "server.inferzero": {
+                    "gpus": self._inf_gpus_spin.value(),
+                    "fit": self._inf_fit_combo.currentData() or "auto",
+                    "budget_gb": _non_negative(self._inf_budget_edit.text()),
+                    "fast": bool(self._inf_fast_check.isChecked()),
+                    "npu": self._inf_npu_combo.currentData() or "",
+                    "expert_cache_gb": _non_negative(self._inf_expert_edit.text()),
+                    "prefix_cache_gb": _non_negative(self._inf_prefix_edit.text()),
+                    "no_prefix_cache": bool(self._inf_no_prefix_check.isChecked()),
+                    "extra_args": extra,
+                },
                 "server.host": self._srv_host_edit.text().strip() or "127.0.0.1",
                 "server.gpu_layers": self._srv_ngl_spin.value(),
                 "server.context_size": int(self._srv_ctx_combo.currentData() or 16384),
@@ -1000,6 +1209,22 @@ class SettingsPage(QWidget):
         )
         self.settings_changed.emit()
         QMessageBox.information(self, "已儲存", "本地 LLM 伺服器參數已保存。")
+
+    def _on_asr_srv_backend_changed(self, backend: str) -> None:
+        if self._loading:
+            return
+        set_asr_local_backend(self._config, backend)
+        self._apply_asr_backend_visibility()
+        self.settings_changed.emit()
+
+    def _apply_asr_backend_visibility(self) -> None:
+        inferzero = current_asr_local_backend(self._config) == BACKEND_INFERZERO
+        for widget in (
+            self._asr_srv_ngl_spin, self._asr_srv_ctx_spin,
+            self._asr_srv_fa_check,
+        ):
+            widget.setEnabled(not inferzero)
+        self._asr_srv_slots_spin.setEnabled(inferzero)
 
     def _on_asr_backend_changed(self, backend: str) -> None:
         if self._loading:
@@ -1066,6 +1291,8 @@ class SettingsPage(QWidget):
                 "whisper.threads": self._w_threads_slider.value(),
                 "asr_server.host": self._asr_srv_host_edit.text().strip() or "127.0.0.1",
                 "asr_server.model_alias": self._asr_srv_alias_edit.text().strip() or "qwen3-asr",
+                "asr_server.backend": self._asr_srv_backend_seg.value(),
+                "asr_server.asr_slots": self._asr_srv_slots_spin.value(),
                 "asr_server.gpu_layers": self._asr_srv_ngl_spin.value(),
                 "asr_server.context_size": self._asr_srv_ctx_spin.value(),
                 "asr_server.flash_attn": bool(self._asr_srv_fa_check.isChecked()),
@@ -1102,7 +1329,10 @@ class SettingsPage(QWidget):
         self._asr_probe_status.set("busy", "測試連線中…")
 
         def work():
-            ok, models, msg = probe_asr_endpoint(cfg)
+            try:
+                ok, models, msg = probe_asr_endpoint(cfg)
+            except Exception as exc:
+                ok, models, msg = False, [], f"測試失敗：{type(exc).__name__}: {exc}"
             self._sig_asr_probed.emit(ok, models, msg)
 
         threading.Thread(target=work, daemon=True).start()

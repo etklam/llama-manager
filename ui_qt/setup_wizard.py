@@ -19,6 +19,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from server_backend import (
+    BACKEND_INFERZERO,
+    BACKEND_LLAMA_CPP,
+    current_server_backend,
+    set_server_backend,
+)
 from tool_manager import TOOL_NAMES, ToolManager
 from ui_qt.widgets import CardFrame, SegmentedControl, StatusLine, role_label
 
@@ -28,6 +34,7 @@ class SetupWizard(QDialog):
 
     _TOOL_LABELS = {
         "llama-server": "llama-server",
+        "inferzero": "inferzero (serverz)",
         "whisper-cli": "whisper-cli",
         "ffmpeg": "FFmpeg",
         "ffprobe": "ffprobe",
@@ -90,6 +97,21 @@ class SetupWizard(QDialog):
         )
         self._usage_seg.value_changed.connect(self._on_usage_changed)
         step1.body_layout.addWidget(self._usage_desc)
+
+        backend_row = QHBoxLayout()
+        backend_row.addWidget(role_label("本機引擎", "muted"))
+        self._backend_seg = SegmentedControl(
+            (
+                (BACKEND_LLAMA_CPP, "llama.cpp Vulkan"),
+                (BACKEND_INFERZERO, "inferzero (Intel)"),
+            ),
+            initial=current_server_backend(self._config),
+            parent=step1,
+        )
+        self._backend_seg.value_changed.connect(
+            lambda _v: self._on_usage_changed(self._usage_seg.value()))
+        backend_row.addWidget(self._backend_seg, 1)
+        step1.body_layout.addLayout(backend_row)
         step1.body_layout.addStretch(1)
         self.stack.addWidget(step1)
 
@@ -178,10 +200,12 @@ class SetupWizard(QDialog):
         root.addLayout(btn_row)
 
     def _on_usage_changed(self, usage: str) -> None:
+        engine = self._backend_seg.value()
+        engine_label = "inferzero" if engine == BACKEND_INFERZERO else "llama-server"
         desc = {
-            "pipeline": "會檢查並準備 whisper-cli / FFmpeg / ffprobe 與本地 llama-server 路徑。",
+            "pipeline": f"會檢查 whisper-cli / FFmpeg / ffprobe 與本地 {engine_label} 路徑。",
             "transcribe": "僅需要 whisper-cli、FFmpeg 與 ffprobe（或使用 Qwen3-ASR 端點）。",
-            "local": "僅需要 llama-server 與文字 GGUF 模型目錄。",
+            "local": f"僅需要本地 {engine_label} 與文字 GGUF 模型目錄。",
             "remote": "無需本機執行檔；完成後可到「引擎與設定 → LLM」建立遠端 API 設定檔。",
         }.get(usage, "")
         self._usage_desc.setText(desc)
@@ -201,12 +225,17 @@ class SetupWizard(QDialog):
 
     def _required_tools(self):
         usage = self._usage_seg.value()
+        local_engine = (
+            "inferzero"
+            if self._backend_seg.value() == BACKEND_INFERZERO
+            else "llama-server"
+        )
         if usage == "pipeline":
-            return ("llama-server", "whisper-cli", "ffmpeg", "ffprobe")
+            return (local_engine, "whisper-cli", "ffmpeg", "ffprobe")
         if usage == "transcribe":
             return ("whisper-cli", "ffmpeg", "ffprobe")
         if usage == "local":
-            return ("llama-server",)
+            return (local_engine,)
         return ()
 
     def _check(self) -> bool:
@@ -261,6 +290,7 @@ class SetupWizard(QDialog):
         if idx == 2:
             self._summary_lbl.setText(
                 f"• 主要用途：{self._usage_seg.value()}\n"
+                f"• 本機引擎：{'inferzero' if self._backend_seg.value() == BACKEND_INFERZERO else 'llama.cpp Vulkan'}\n"
                 f"• 文字模型目錄：{self._model_dir_edit.text().strip() or '（預設）'}\n"
                 f"• Whisper 模型目錄：{self._whisper_dir_edit.text().strip() or '（預設）'}\n\n"
                 "按下「完成並套用」後，即可從「工作站主頁」一鍵啟動 LLM 與 ASR 模型！"
@@ -275,9 +305,11 @@ class SetupWizard(QDialog):
             self._config.set("whisper.model_dir", str(Path(whisper_dir).expanduser()))
         for name, ed in self._tool_edits.items():
             self._tools.set_path(name, ed.text().strip())
+        set_server_backend(self._config, self._backend_seg.value())
 
         values = {
             "usage": self._usage_seg.value(),
+            "backend": self._backend_seg.value(),
             "model_dir": model_dir,
             "whisper_model_dir": whisper_dir,
             **{name: ed.text().strip() for name, ed in self._tool_edits.items()},

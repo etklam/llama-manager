@@ -310,7 +310,12 @@ def probe_asr_endpoint(
         }
         if cfg.proxy and not loopback:
             client_kwargs["proxy"] = cfg.proxy
-        owned_client = httpx.Client(**client_kwargs)
+        try:
+            owned_client = httpx.Client(**client_kwargs)
+        except (ValueError, TypeError, httpx.InvalidURL) as exc:
+            # A malformed proxy (for example "127.0.0.1:7890" without a
+            # scheme) fails while building the client, before any request.
+            return False, [], f"連線設定無效（請檢查代理設定）：{exc}"
         client = owned_client
 
     try:
@@ -346,7 +351,7 @@ def probe_asr_endpoint(
             return False, [], f"端點未提供 /models 或 /health（HTTP {h_resp.status_code}）"
 
         return False, [], f"連線回應異常（HTTP {resp.status_code}）"
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, httpx.InvalidURL) as exc:
         return False, [], f"無法連線：{type(exc).__name__}: {exc}"
     finally:
         if owned_client is not None:

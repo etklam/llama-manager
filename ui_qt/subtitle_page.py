@@ -233,7 +233,10 @@ class SubtitlePage(LogMixin, QWidget):
         cm = self._config
         saved_batch = cm.get("ui.batch_size", 15) if cm else 15
         saved_temp = cm.get("ui.temperature", 0.2) if cm else 0.2
-        saved_tokens = cm.get("ui.max_tokens", 16384) if cm else 16384
+        try:
+            saved_tokens = int(cm.get("ui.max_tokens", 16384)) if cm else 16384
+        except (TypeError, ValueError):
+            saved_tokens = 16384
         saved_workers = cm.get("ui.max_workers", 3) if cm else 3
         saved_fast = cm.get("ui.single_step", True) if cm else True
 
@@ -269,9 +272,13 @@ class SubtitlePage(LogMixin, QWidget):
         self._tokens_combo = QComboBox(self._adv_section)
         for val in (512, 1024, 2048, 4096, 8192, 16384, 32768):
             self._tokens_combo.addItem(str(val), val)
-        idx = self._tokens_combo.findData(int(saved_tokens))
-        if idx >= 0:
-            self._tokens_combo.setCurrentIndex(idx)
+        idx = self._tokens_combo.findData(saved_tokens)
+        if idx < 0:
+            # Preserve a value outside the preset list; selecting index 0
+            # would silently rewrite it to 512 on the next run.
+            self._tokens_combo.addItem(str(saved_tokens), saved_tokens)
+            idx = self._tokens_combo.count() - 1
+        self._tokens_combo.setCurrentIndex(idx)
         tok_row.addWidget(self._tokens_combo, 1)
         al.addLayout(tok_row)
 
@@ -366,7 +373,11 @@ class SubtitlePage(LogMixin, QWidget):
                     self._llm_banner.set_message("warn", "請先設定遠端 API 模型。", "設定")
             else:
                 if self._get_server_running():
-                    self._llm_status.set("ok", f":{self._get_port()}  {target.model or '(未命名模型)'}")
+                    self._llm_status.set(
+                        "ok",
+                        f"{target.name}  :{self._get_port()}  "
+                        f"{target.model or '(未命名模型)'}",
+                    )
                     self._llm_banner.setVisible(False)
                 else:
                     self._llm_status.set("warn", f"未啟動（選定：{target.model or '無'}）")

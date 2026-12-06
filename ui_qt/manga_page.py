@@ -689,7 +689,9 @@ class MangaPage(LogMixin, QWidget):
                 run_id=self.run_id,
             )
             set_config_values(self.config, {"manga." + key: value for key, value in values.items()})
-            self.runner = MangaRunner(self.server, snapshot, self.events.put)
+            self.runner = MangaRunner(
+                self.server, snapshot, self.events.put,
+                shutdown_check=lambda: self._closing)
             self._set_running(True)
             run_bus.begin(CHANNEL_MANGA, "漫畫 OCR／翻譯", "驗證輸入與 checkpoint…")
             self._set_status("驗證輸入與 checkpoint…", state="busy")

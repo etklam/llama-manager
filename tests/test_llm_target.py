@@ -155,6 +155,17 @@ class TestLocalResolution:
         target = resolve_llm_target(cm, lambda: 8080, lambda: '')
         assert target.model == ''  # the preflight/runner reports it, not the resolver
 
+    def test_local_target_reports_configured_backend(self, cm):
+        cm.set('server.backend', 'inferzero')
+        target = resolve_llm_target(cm, lambda: 8080, lambda: 'qwen')
+        assert target.backend == 'inferzero'
+        assert target.name == 'inferzero (local)'
+
+    def test_local_target_defaults_to_llama_cpp(self, cm):
+        target = resolve_llm_target(cm, lambda: 8080, lambda: 'qwen')
+        assert target.backend == 'llama_cpp'
+        assert target.name == 'llama-server (local)'
+
     def test_local_target_uses_an_explicit_lan_host(self, cm):
         cm.set('server.host', '192.168.1.20')
         target = resolve_llm_target(cm, lambda: 8081, lambda: 'm')

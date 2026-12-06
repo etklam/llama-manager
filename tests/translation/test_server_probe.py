@@ -236,3 +236,43 @@ class TestUnreachableMessage:
         message = unreachable_message("http://localhost:8080/v1",
                                       ServerInfo(reachable=False))
         assert "no response" in message
+
+    def test_names_inferzero(self):
+        message = unreachable_message(
+            "http://localhost:8080/v1",
+            ServerInfo(reachable=False, error="refused", engine="inferzero"),
+        )
+        assert "inferzero" in message
+
+
+class TestInferzeroProps:
+    def test_reads_slots_and_context(self):
+        payload = {
+            "engine": "inferzero",
+            "model": "qwen3.8-27b",
+            "n_ctx": 16384,
+            "stats": {"slots": 3, "busy": False},
+            "modalities": {"vision": False, "audio": False},
+        }
+        with patch("translation.server_probe.httpx.get",
+                   return_value=_FakeResponse(payload=payload)):
+            info = probe_server("http://localhost:8080/v1")
+        assert info.reachable is True
+        assert info.engine == "inferzero"
+        assert info.slots == 3
+        assert info.context_size == 16384
+
+    def test_asr_only_process_is_not_ready(self):
+        """-m none answers 200 with an empty model; translation must wait."""
+        payload = {
+            "engine": "inferzero",
+            "model": "",
+            "n_ctx": 0,
+            "modalities": {"vision": False, "audio": True},
+        }
+        with patch("translation.server_probe.httpx.get",
+                   return_value=_FakeResponse(payload=payload)):
+            info = probe_server("http://localhost:8080/v1")
+        assert info.reachable is False
+        assert info.retryable is True
+        assert "聊天模型" in info.error

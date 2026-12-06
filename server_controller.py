@@ -11,6 +11,18 @@ import time
 from pathlib import Path
 from typing import Optional, Callable
 
+from server_backend import (
+    ASRCommandParams,
+    BACKEND_LLAMA_CPP,
+    InferzeroOptions,
+    LLMCommandParams,
+    build_asr_command,
+    build_llm_command,
+    display_name,
+    get_backend_spec,
+    normalize_backend,
+)
+
 
 class ServerBusyError(RuntimeError):
     pass
@@ -41,6 +53,7 @@ class ServerController:
         self.last_command = None
         self.logs = deque(maxlen=4000)
         self._server_exe = server_exe
+        self._backend = BACKEND_LLAMA_CPP
         self._log_callback = log_callback
         self._process: Optional[subprocess.Popen] = None
         self._running = False
@@ -59,6 +72,17 @@ class ServerController:
     def executable(self) -> Path:
         return Path(self._server_exe)
 
+    def set_backend(self, backend: str) -> None:
+        """Use a different local engine for the next start."""
+        with self._state_lock:
+            if self._running:
+                raise RuntimeError("Cannot change the server backend while running")
+            self._backend = normalize_backend(backend)
+
+    @property
+    def backend(self) -> str:
+        return self._backend
+
     @owned_operation
     def start(self, model_path: str, port: int, host: str,
               gpu_layers: int, context_size: int, batch_size: int,
@@ -72,7 +96,9 @@ class ServerController:
               dflash_gpu_layers: str = "all",
               dflash_device: str = "Vulkan0",
               mmproj_path: str = "", device: str = "",
-              extra_args: tuple = ()) -> None:
+              extra_args: tuple = (),
+              *, backend: Optional[str] = None, alias: str = "",
+              inferzero_options: Optional[InferzeroOptions] = None) -> None:
         """Start the server with given params.
 
         Args:
@@ -112,7 +138,11 @@ class ServerController:
         if not model_file.exists():
             raise FileNotFoundError(f"Model file not found: {model_path}")
 
-        if dflash_enabled and not Path(dflash_model_path).is_file():
+        # Resolve the engine first: DFlash is a llama.cpp-only feature, so a
+        # stale DFlash setting must not block an inferzero launch.
+        effective_backend = normalize_backend(backend or self._backend)
+        if (get_backend_spec(effective_backend).supports_dflash
+                and dflash_enabled and not Path(dflash_model_path).is_file()):
             raise FileNotFoundError(
                 f"DFlash draft model file not found: {dflash_model_path}"
             )
@@ -121,46 +151,76 @@ class ServerController:
                 f"Multimodal projector file not found: {mmproj_path}"
             )
 
-        # Build command
-        cmd = [
-            str(self._server_exe),
-            "-m", model_path,
-            "--port", str(port),
-            "--host", host,
-            "-ngl", str(gpu_layers),
-            "-c", str(context_size),
-            "-b", str(batch_size)
-        ]
+        # Build command through the backend table. The llama.cpp branch is the
+        # historical argv; inferzero gets a strict whitelist of its own flags.
+        params = LLMCommandParams(
+            model_path=model_path,
+            port=port,
+            host=host,
+            context_size=context_size,
+            parallel=parallel,
+            gpu_layers=gpu_layers,
+            batch_size=batch_size,
+            flash_attn=flash_attn,
+            cont_batching=cont_batching,
+            cache_type_k=cache_type_k,
+            cache_type_v=cache_type_v,
+            dflash_enabled=dflash_enabled,
+            dflash_model_path=dflash_model_path,
+            dflash_n_max=dflash_n_max,
+            dflash_gpu_layers=dflash_gpu_layers,
+            dflash_device=dflash_device,
+            mmproj_path=mmproj_path,
+            device=device,
+            extra_args=tuple(extra_args),
+            alias=alias,
+            inferzero=inferzero_options or InferzeroOptions(),
+        )
+        cmd = build_llm_command(self._server_exe, effective_backend, params)
+        self.start_command(cmd, port, host=host)
 
-        # Concurrency: enable multiple server slots so ThreadPoolExecutor
-        # workers on the client side are actually processed in parallel.
-        if parallel and parallel > 0:
-            cmd += ["--parallel", str(parallel)]
-        if cont_batching:
-            cmd += ["--cont-batching"]
-        if flash_attn or dflash_enabled:
-            cmd += ["--flash-attn", "on"]
-        # KV cache quantization (requires flash-attn on most builds).
-        if cache_type_k:
-            cmd += ["--cache-type-k", cache_type_k]
-        if cache_type_v:
-            cmd += ["--cache-type-v", cache_type_v]
-        if dflash_enabled:
-            cmd += [
-                "--spec-draft-model", dflash_model_path,
-                "--spec-type", "draft-dflash",
-                "--spec-draft-n-max", str(dflash_n_max),
-                "--spec-draft-ngl", str(dflash_gpu_layers),
-            ]
-            if dflash_device:
-                cmd += ["--spec-draft-device", dflash_device]
-            cmd += ["--jinja"]
-        if mmproj_path:
-            cmd += ["--mmproj", mmproj_path]
+    @owned_operation
+    def start_asr(self, model_path: str, port: int, host: str, *,
+                  backend: Optional[str] = None, mmproj_path: str = "",
+                  device: str = "", gpu_layers: int = 99,
+                  context_size: int = 4096, batch_size: int = 512,
+                  flash_attn: bool = True, model_alias: str = "qwen3-asr",
+                  asr_slots: int = 1, extra_args: tuple = ()) -> None:
+        """Start a speech-only server with the selected local backend.
 
-        if device:
-            cmd += ["--device", device]
-        cmd += list(extra_args)
+        llama.cpp runs a Qwen3-ASR chat GGUF plus projector; inferzero runs
+        ``-m none --asr <gguf>`` and finds the projector beside the GGUF.
+        """
+        if self._running:
+            raise RuntimeError("Server is already running")
+
+        self._validate_executable()
+
+        model_file = Path(model_path)
+        if not model_file.exists():
+            raise FileNotFoundError(f"Model file not found: {model_path}")
+
+        effective_backend = normalize_backend(backend or self._backend)
+        if (effective_backend == BACKEND_LLAMA_CPP and mmproj_path
+                and not Path(mmproj_path).is_file()):
+            raise FileNotFoundError(
+                f"Multimodal projector file not found: {mmproj_path}")
+
+        params = ASRCommandParams(
+            model_path=model_path,
+            port=port,
+            host=host,
+            mmproj_path=mmproj_path,
+            device=device,
+            gpu_layers=gpu_layers,
+            context_size=context_size,
+            batch_size=batch_size,
+            flash_attn=flash_attn,
+            model_alias=model_alias,
+            asr_slots=asr_slots,
+            extra_args=tuple(extra_args),
+        )
+        cmd = build_asr_command(self._server_exe, effective_backend, params)
         self.start_command(cmd, port, host=host)
 
     def _validate_executable(self) -> None:
@@ -176,7 +236,7 @@ class ServerController:
             return
         if not executable.is_file():
             raise FileNotFoundError(
-                f"llama-server executable not found: {executable}")
+                f"{display_name(self._backend)} executable not found: {executable}")
 
     @contextmanager
     def lease(self, name):

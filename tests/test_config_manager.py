@@ -520,6 +520,16 @@ class TestConfigValidation:
         # Current config is valid, so should be empty or no errors
         assert len(errors) == 0, "Valid config should have no validation errors"
 
+    def test_validate_non_object_sections_do_not_crash(self, config_manager):
+        """A hand-edited list must be reported, not raise AttributeError."""
+        config_manager.set("server", [])
+        config_manager.set("ui", [])
+
+        errors = config_manager.validate()
+
+        assert any("'server' must be an object" in error for error in errors)
+        assert any("'ui' must be an object" in error for error in errors)
+
     def test_validate_missing_required_key(self, temp_config_file):
         """Test validation detects missing required keys after merge."""
         # Create config without 'server' section
@@ -869,6 +879,37 @@ class TestConfigRecoveryAndBatching:
 
         assert config['server']['port'] == 8080
         assert target.exists()
+
+
+class TestLocalBackendConfig:
+    def test_backend_defaults(self, tmp_path):
+        manager = ConfigManager(str(tmp_path / "config.json"))
+        manager.load()
+
+        assert manager.get("server.backend") == "llama_cpp"
+        assert manager.get("asr_server.backend") == ""
+        assert manager.get("asr_server.asr_slots") == 1
+        assert manager.get("paths.inferzero_exe") == ""
+        assert manager.get("whisper.output_format") == "srt"
+        assert manager.get("server.inferzero.fit") == "auto"
+
+    def test_invalid_backend_is_reported(self, tmp_path):
+        manager = ConfigManager(str(tmp_path / "config.json"))
+        manager.load()
+        manager.set("server.backend", "nonsense")
+
+        errors = manager.validate()
+
+        assert any("server.backend" in error for error in errors)
+
+    def test_invalid_asr_slots_is_reported(self, tmp_path):
+        manager = ConfigManager(str(tmp_path / "config.json"))
+        manager.load()
+        manager.set("asr_server.asr_slots", 9)
+
+        errors = manager.validate()
+
+        assert any("asr_server.asr_slots" in error for error in errors)
 
 
 if __name__ == "__main__":

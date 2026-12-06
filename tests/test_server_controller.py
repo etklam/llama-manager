@@ -585,3 +585,84 @@ class TestPortProperty:
                 assert controller.port is None
             finally:
                 os.unlink(temp_path)
+
+
+class TestInferzeroStart:
+    @patch('server_controller.subprocess.Popen')
+    def test_start_uses_inferzero_flags(self, mock_popen, temp_model_file):
+        mock_process = Mock()
+        mock_process.stdout.readline.return_value = ''
+        mock_process.poll.return_value = None
+        mock_popen.return_value = mock_process
+
+        controller = ServerController(Path("serverz.exe"), Mock())
+        controller.set_backend("inferzero")
+        controller.start(
+            model_path=temp_model_file,
+            port=8080,
+            host="127.0.0.1",
+            gpu_layers=99,
+            context_size=16384,
+            batch_size=512,
+            parallel=3,
+            alias="qwen",
+        )
+
+        cmd = mock_popen.call_args[0][0]
+        assert cmd[:2] == ["serverz.exe", "-m"]
+        assert cmd[cmd.index("--slots") + 1] == "3"
+        assert cmd[cmd.index("--alias") + 1] == "qwen"
+        assert "--no-swap" in cmd
+        for flag in ("-ngl", "-b", "--flash-attn", "--cache-type-k",
+                     "--cache-type-v", "--parallel", "--cont-batching",
+                     "--jinja", "--device"):
+            assert flag not in cmd
+
+    @patch('server_controller.subprocess.Popen')
+    def test_stale_dflash_setting_does_not_block_inferzero(
+            self, mock_popen, temp_model_file, tmp_path):
+        mock_process = Mock()
+        mock_process.stdout.readline.return_value = ''
+        mock_process.poll.return_value = None
+        mock_popen.return_value = mock_process
+
+        controller = ServerController(Path("serverz.exe"), Mock())
+        controller.set_backend("inferzero")
+        controller.start(
+            model_path=temp_model_file,
+            port=8080,
+            host="127.0.0.1",
+            gpu_layers=99,
+            context_size=16384,
+            batch_size=512,
+            dflash_enabled=True,
+            dflash_model_path=str(tmp_path / "deleted-draft.gguf"),
+        )
+
+        cmd = mock_popen.call_args[0][0]
+        assert "--spec-draft-model" not in cmd
+        assert "--spec-type" not in cmd
+
+    @patch('server_controller.subprocess.Popen')
+    def test_start_asr_is_speech_only(self, mock_popen, temp_model_file):
+        mock_process = Mock()
+        mock_process.stdout.readline.return_value = ''
+        mock_process.poll.return_value = None
+        mock_popen.return_value = mock_process
+
+        controller = ServerController(Path("serverz.exe"), Mock())
+        controller.start_asr(
+            model_path=temp_model_file,
+            port=8081,
+            host="127.0.0.1",
+            backend="inferzero",
+            asr_slots=2,
+        )
+
+        cmd = mock_popen.call_args[0][0]
+        assert cmd[1:3] == ["-m", "none"]
+        assert cmd[cmd.index("--asr") + 1] == temp_model_file
+        assert cmd[cmd.index("--asr-slots") + 1] == "2"
+        assert "--no-swap" not in cmd
+        assert "--slots" not in cmd
+        assert "-c" not in cmd

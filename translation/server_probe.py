@@ -25,6 +25,13 @@ from typing import Optional, Tuple
 
 import httpx
 
+from server_backend import (
+    BACKEND_INFERZERO,
+    LLAMA_PROPS_MARKERS,
+    display_name,
+    parse_props,
+)
+
 # Read timeout, for a server that accepted the connection but is busy loading a
 # model.
 PROBE_TIMEOUT = 3.0
@@ -40,13 +47,8 @@ PROBE_CONNECT_TIMEOUT = 1.0
 # Fields emitted by llama-server's /props response across current and older
 # builds. `total_slots` is deliberately not required by itself: older builds may
 # omit it, but still identify themselves through model/generation metadata.
-LLAMA_PROPS_MARKERS = frozenset({
-    'total_slots',
-    'model_path',
-    'default_generation_settings',
-    'chat_template',
-    'modalities',
-})
+# The set lives in server_backend so the probe and command table share it; the
+# name stays here for callers that import it.
 
 
 @dataclass(frozen=True)
@@ -64,6 +66,8 @@ class ServerInfo:
     context_size: Optional[int] = None
     error: Optional[str] = None
     retryable: bool = False
+    # Backend reported by /props ("llama_cpp" or "inferzero"), when known.
+    engine: Optional[str] = None
 
 
 def props_url(api_url: str) -> str:
@@ -134,40 +138,34 @@ def probe_server(api_url: str, timeout: float = PROBE_TIMEOUT) -> ServerInfo:
         )
 
     # Reachability alone is not enough: another local service can occupy the
-    # configured port and return 200 from /props. Treat it as llama-server only
-    # when its response carries at least one known llama-server property. This
-    # avoids declaring preflight success and then falling into per-batch retries
-    # against an unrelated HTTP service.
-    if not isinstance(payload, dict) or not (payload.keys() & LLAMA_PROPS_MARKERS):
+    # configured port and return 200 from /props. parse_props accepts only a
+    # llama.cpp-shaped body or inferzero's `engine: "inferzero"`, so an
+    # unrelated HTTP service cannot pass preflight and then fail per batch.
+    parsed = parse_props(payload)
+    if parsed is None:
         return ServerInfo(
             reachable=False,
             error=f"Unexpected /props response from {url}",
         )
 
-    slots = payload.get('total_slots')
-    if not isinstance(slots, int) or slots < 1:
-        slots = None
-
-    generation_settings = payload.get('default_generation_settings')
-    context_size = None
-    if isinstance(generation_settings, dict):
-        n_ctx = generation_settings.get('n_ctx')
-        if isinstance(n_ctx, int) and n_ctx > 0:
-            # llama-server exposes the generation context for a request/slot
-            # here.  Do not divide it by total_slots again: builds using a
-            # shared total context have already derived the slot_n_ctx value
-            # reported in default_generation_settings.
-            context_size = n_ctx
-
-    model_path = payload.get('model_path')
-    if not isinstance(model_path, str):
-        model_path = None
+    if parsed.backend == BACKEND_INFERZERO and not parsed.ready:
+        # -m none (ASR-only) or a model that failed to load answers 200 with an
+        # empty model. That is reachable but not ready for translation; treat it
+        # like a cold start so the caller can wait and retry.
+        return ServerInfo(
+            reachable=False,
+            error=("inferzero 尚未載入聊天模型（可能是 ASR-only 程序，"
+                   "或模型仍在載入）"),
+            retryable=True,
+            engine=parsed.backend,
+        )
 
     return ServerInfo(
         reachable=True,
-        slots=slots,
-        model_path=model_path,
-        context_size=context_size,
+        slots=parsed.slots,
+        model_path=parsed.model_path,
+        context_size=parsed.context_size,
+        engine=parsed.backend,
     )
 
 
@@ -193,14 +191,17 @@ def clamp_workers(requested: int, info: ServerInfo) -> Tuple[int, Optional[str]]
     return info.slots, (
         f"workers {requested} → server 只有 {info.slots} "
         f"slot{'s' if info.slots > 1 else ''}，已調整為 {info.slots}"
-        "（要真並行請在 Server 分頁提高「並發槽 (-np)」並重啟）"
+        "（要真並行請在工作站主頁提高「並發槽」並重啟）"
     )
 
 
-def unreachable_message(api_url: str, info: ServerInfo) -> str:
+def unreachable_message(api_url: str, info: ServerInfo,
+                        backend: Optional[str] = None) -> str:
     """User-facing text for a failed preflight."""
     detail = info.error or "no response"
+    name = display_name(backend) if backend else (
+        "inferzero" if info.engine == BACKEND_INFERZERO else "llama-server")
     return (
-        f"llama-server 未回應 ({props_url(api_url)}): {detail}\n"
-        "請先在 Server 分頁啟動伺服器並等模型載入完成。"
+        f"{name} 未回應 ({props_url(api_url)}): {detail}\n"
+        "請先在工作站主頁啟動伺服器並等模型載入完成。"
     )

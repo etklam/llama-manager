@@ -220,6 +220,20 @@ class TestProbeAsrEndpoint:
         assert ok is False
         assert "503" in msg
 
+    def test_malformed_proxy_is_reported_not_raised(self):
+        # Building the client raises ValueError for a proxy without a scheme;
+        # the UI worker must still receive a result and re-enable its button.
+        ok, models, msg = probe_asr_endpoint(
+            AsrApiConfig(
+                base_url="http://example.invalid/v1",
+                model="qwen3-asr",
+                proxy="127.0.0.1:7890",
+            ),
+        )
+        assert ok is False
+        assert models == []
+        assert "代理" in msg
+
     def test_probe_reports_401_and_connection_errors(self):
         def auth_fail(request):
             return httpx.Response(401, request=request)

@@ -33,6 +33,7 @@ from audio_download import parse_urls
 from base_registry import BaseModelRegistry
 from constants import SUPPORTED_MEDIA, WHISPER_LANGUAGES
 from file_listbox import scan_directory
+from server_backend import current_asr_local_backend, display_name
 from transcription_runner import TranscriptionBatchReport, TranscriptionPresenter, TranscriptionRunner
 from ui_helpers import CHANNEL_WHISPER, LogMixin, extract_combo_code, populate_language_combo, run_bus
 from ui_qt.widgets import (
@@ -47,7 +48,6 @@ from ui_qt.widgets import (
 from whisper_policy import (
     chunking_enabled,
     chunking_label,
-    existing_srt_for,
     set_chunking_enabled,
     set_skip_existing_enabled,
     skip_existing_enabled,
@@ -249,6 +249,23 @@ class WhisperPage(LogMixin, QWidget):
         opt_card = CardFrame("轉錄選項")
         ol = opt_card.body_layout
 
+        fmt_row = QHBoxLayout()
+        fmt_row.addWidget(role_label("輸出格式", "muted"))
+        self._output_seg = SegmentedControl(
+            (
+                ("srt", "SRT（需時間軸）"),
+                ("txt", "TXT（逐字稿）"),
+            ),
+            initial=str(self._config.get("whisper.output_format", "srt") or "srt")
+            if self._config else "srt",
+            parent=opt_card,
+        )
+        self._output_seg.value_changed.connect(self._on_output_format_changed)
+        fmt_row.addWidget(self._output_seg, 1)
+        ol.addLayout(fmt_row)
+        self._output_engine_lbl = role_label("", "micro", True)
+        ol.addWidget(self._output_engine_lbl)
+
         lang_row = QHBoxLayout()
         lang_row.addWidget(role_label("來源語言", "muted"))
         self._lang_combo = QComboBox(opt_card)
@@ -305,6 +322,8 @@ class WhisperPage(LogMixin, QWidget):
             populate_language_combo(self._lang_combo, WHISPER_LANGUAGES, saved_lang)
             self._chunk_check.setChecked(chunking_enabled(cm))
             self._skip_exist_check.setChecked(skip_existing_enabled(cm))
+            fmt = str(cm.get("whisper.output_format", "srt") or "srt")
+            self._output_seg.set_value(fmt if fmt in ("srt", "txt") else "srt")
             self._download_dir_edit.setText(
                 cm.get("whisper.download_dir", "") or str(user_data_dir() / "downloads")
             )
@@ -319,8 +338,24 @@ class WhisperPage(LogMixin, QWidget):
         cm.set("whisper.last_model", self._model_combo.currentText())
         cm.set("whisper.language", extract_combo_code(self._lang_combo.currentText()))
         cm.set("whisper.download_dir", self._download_dir_edit.text().strip())
+        cm.set("whisper.output_format", self._output_seg.value())
         set_chunking_enabled(cm, bool(self._chunk_check.isChecked()))
         set_skip_existing_enabled(cm, bool(self._skip_exist_check.isChecked()))
+
+    def _output_format(self) -> str:
+        return self._output_seg.value() if hasattr(self, "_output_seg") else "srt"
+
+    def _uses_api(self) -> bool:
+        """TXT may use Qwen3-ASR; SRT always needs whisper.cpp's timings."""
+        if self._output_format() != "txt" or self._config is None:
+            return False
+        return current_asr_backend(self._config) == BACKEND_QWEN3_ASR_API
+
+    def _on_output_format_changed(self, _value: str) -> None:
+        if self._loading:
+            return
+        self._save_settings()
+        self.refresh_state()
 
     def _populate_models(self) -> None:
         models = self._get_whisper_models()
@@ -351,10 +386,21 @@ class WhisperPage(LogMixin, QWidget):
         self.refresh_state()
 
     def refresh_state(self) -> None:
-        backend = current_asr_backend(self._config)
-        is_api = backend == BACKEND_QWEN3_ASR_API
+        is_api = self._uses_api()
         self._cli_opts_box.setVisible(not is_api)
         self._api_opts_info.setVisible(is_api)
+        if self._output_format() == "srt":
+            self._output_engine_lbl.setText(
+                "SRT 一律使用 whisper.cpp，以取得準確時間軸。")
+        elif is_api:
+            self._output_engine_lbl.setText(
+                "TXT 使用 Qwen3-ASR API（"
+                + display_name(current_asr_local_backend(self._config))
+                + "）。")
+        else:
+            self._output_engine_lbl.setText(
+                "TXT 目前使用 whisper.cpp；若要改用 inferzero，請到"
+                "「引擎與設定 → ASR」切換為 Qwen3-ASR API。")
 
         if is_api:
             cfg = resolve_asr_api_config(self._config)
@@ -404,9 +450,10 @@ class WhisperPage(LogMixin, QWidget):
         files = scan_directory(directory, SUPPORTED_MEDIA)
         skipped = 0
         if self._skip_exist_check.isChecked():
+            suffix = ".txt" if self._output_format() == "txt" else ".srt"
             kept = []
             for f in files:
-                if existing_srt_for(f).exists():
+                if Path(f).with_suffix(suffix).exists():
                     skipped += 1
                 else:
                     kept.append(f)
@@ -431,7 +478,8 @@ class WhisperPage(LogMixin, QWidget):
         files = self.queue.files
         if not self._skip_exist_check.isChecked():
             return files
-        return [f for f in files if not existing_srt_for(f).exists()]
+        suffix = ".txt" if self._output_format() == "txt" else ".srt"
+        return [f for f in files if not Path(f).with_suffix(suffix).exists()]
 
     def _start_local_transcription(self) -> None:
         if self._busy or self._runner.running:
@@ -470,20 +518,12 @@ class WhisperPage(LogMixin, QWidget):
             if not directory:
                 raise ValueError("請選擇音訊及逐字稿輸出資料夾。")
 
-            backend = current_asr_backend(self._config)
-            if backend == BACKEND_QWEN3_ASR_API:
-                cfg = resolve_asr_api_config(self._config)
-                err = validate_asr_api_config(cfg)
-                if err:
-                    raise ValueError(err)
-            else:
-                cli_path = self._config.get("whisper.cli_path", "").strip()
-                if not cli_path or not self._model_combo.currentText():
-                    raise ValueError("請先設定 whisper-cli 路徑並選擇轉錄模型。")
+            if not self._validate_backend_ready():
+                return
 
             self._save_settings()
             template = self._build_request("download.wav")
-            if backend != BACKEND_QWEN3_ASR_API:
+            if not self._uses_api():
                 cli_missing = (
                     template.cli_path.parent != Path(".")
                     and not template.cli_path.is_file()
@@ -502,12 +542,17 @@ class WhisperPage(LogMixin, QWidget):
         threading.Thread(
             target=self._runner.run_urls,
             args=(urls, output_dir, lambda path: replace(template, source=Path(path))),
-            kwargs={"skip_existing": skip_existing},
+            kwargs={
+                "skip_existing": skip_existing,
+                "output_format": self._output_format(),
+            },
             daemon=True,
         ).start()
 
     def _validate_backend_ready(self) -> bool:
-        backend = current_asr_backend(self._config)
+        backend = (
+            BACKEND_QWEN3_ASR_API if self._uses_api() else BACKEND_WHISPER_CLI
+        )
         if backend == BACKEND_QWEN3_ASR_API:
             cfg = resolve_asr_api_config(self._config)
             err = validate_asr_api_config(cfg)
@@ -525,7 +570,10 @@ class WhisperPage(LogMixin, QWidget):
 
     def _build_request(self, filepath: str) -> TranscriptionRequest:
         language = extract_combo_code(self._lang_combo.currentText())
-        backend = current_asr_backend(self._config)
+        output_format = self._output_format()
+        backend = (
+            BACKEND_QWEN3_ASR_API if self._uses_api() else BACKEND_WHISPER_CLI
+        )
         if backend == BACKEND_QWEN3_ASR_API:
             api_cfg = resolve_asr_api_config(self._config)
             self._log("INFO", f"ASR API: {api_cfg.base_url} (model={api_cfg.model})")
@@ -534,6 +582,7 @@ class WhisperPage(LogMixin, QWidget):
                 language=language,
                 backend=BACKEND_QWEN3_ASR_API,
                 asr_api=api_cfg,
+                output_format=output_format,
             )
         cli_path = self._config.get("whisper.cli_path", "").strip()
         model_dir = self._config.get("whisper.model_dir", "").strip()
@@ -550,6 +599,7 @@ class WhisperPage(LogMixin, QWidget):
             threads=threads,
             chunk_long_audio=bool(self._chunk_check.isChecked()),
             backend=BACKEND_WHISPER_CLI,
+            output_format=output_format,
         )
 
     def _begin_run(self, title: str) -> None:

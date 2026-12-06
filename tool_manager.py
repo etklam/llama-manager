@@ -16,9 +16,16 @@ from pathlib import Path
 from typing import Optional
 
 from app_paths import default_tool_paths, executable_name
+from server_backend import TOOL_EXECUTABLES
 
 
-TOOL_NAMES = ("llama-server", "whisper-cli", "ffmpeg", "ffprobe")
+TOOL_NAMES = ("llama-server", "inferzero", "whisper-cli", "ffmpeg", "ffprobe")
+
+# Per-tool version probe. inferzero's serverz has no --version and treats an
+# unknown option as fatal, so it is probed with --help.
+_PROBE_ARGS = {
+    "inferzero": ("--help",),
+}
 
 
 @dataclass(frozen=True)
@@ -36,6 +43,7 @@ class ToolManager:
 
     _CONFIG_KEYS = {
         "llama-server": "paths.server_exe",
+        "inferzero": "paths.inferzero_exe",
         "whisper-cli": "whisper.cli_path",
         "ffmpeg": "paths.ffmpeg",
         "ffprobe": "paths.ffprobe",
@@ -64,6 +72,9 @@ class ToolManager:
                        if configured_runtime else self._defaults["runtime_dir"])
         if name == "llama-server":
             return runtime_dir / executable_name("llama-server", platform=self.platform)
+        if name == "inferzero":
+            return (self.data_dir / "tools" / "inferzero" / "bin"
+                    / executable_name("serverz", platform=self.platform))
         if name == "whisper-cli":
             return runtime_dir / executable_name(
                 "whisper-cli", platform=self.platform)
@@ -81,8 +92,11 @@ class ToolManager:
         if bundled.is_file():
             return bundled
 
-        path_name = executable_name(name, platform=self.platform)
-        on_path = shutil.which(path_name) or (shutil.which(name) if path_name != name else None)
+        path_name = executable_name(
+            TOOL_EXECUTABLES.get(name, name), platform=self.platform)
+        on_path = shutil.which(path_name)
+        if not on_path and path_name != TOOL_EXECUTABLES.get(name, name):
+            on_path = shutil.which(TOOL_EXECUTABLES.get(name, name))
         return Path(on_path) if on_path else bundled
 
     def check(self, name: str, path: str | Path | None = None,
@@ -113,7 +127,8 @@ class ToolManager:
         if probe:
             try:
                 result = subprocess.run(
-                    [str(candidate), "--version"], capture_output=True,
+                    [str(candidate), *_PROBE_ARGS.get(name, ("--version",))],
+                    capture_output=True,
                     text=True, timeout=5, encoding="utf-8", errors="replace",
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             except (OSError, subprocess.SubprocessError) as error:

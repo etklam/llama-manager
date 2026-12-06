@@ -22,6 +22,7 @@ from whisper_transcription import (
 from transcription_runner import TranscriptionPresenter, TranscriptionRunner
 from translation.local_llm_translator import LocalLLMTranslator
 from translation.transport import FatalProviderError, ProviderUnavailableError
+from server_backend import backend_ready_timeout
 from translation.preflight import PreflightPlan, plan_for_target, run_preflight
 from utils.atomic_io import CommitGate, atomic_write_text
 from utils.srt_parser import (
@@ -135,18 +136,27 @@ class PipelineRunner:
         self._stop_event.set()
         self._whisper_runner.stop()
 
-    def _wait_for_server(self, api_url, requested_workers):
+    def _wait_for_server(self, target, requested_workers):
         """Wait for cold-start transport/503 failures without blocking the UI."""
-        deadline = time.monotonic() + SERVER_READY_TIMEOUT_SECONDS
+        backend = getattr(target, 'backend', None)
+        deadline = time.monotonic() + backend_ready_timeout(backend)
         while not self._stop_requested:
-            plan = run_preflight(api_url, requested_workers)
+            # A process that exited (e.g. inferzero rejected the GGUF) will
+            # never answer; fail now instead of waiting out the whole budget.
+            server = getattr(self, 'local_server', None)
+            if server is not None and not getattr(server, 'running', True):
+                return run_preflight(target.api_url, requested_workers,
+                                     backend=backend)
+            plan = run_preflight(target.api_url, requested_workers,
+                                 backend=backend)
             if plan.reachable or not plan.info.retryable:
                 return plan
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return plan
             self._on_progress(
-                f"Waiting for llama-server to be ready ({remaining:.0f}s remaining)...")
+                f"Waiting for {target.name} to be ready "
+                f"({remaining:.0f}s remaining)...")
             if self._stop_event.wait(min(SERVER_READY_POLL_SECONDS, remaining)):
                 break
         return None
@@ -154,13 +164,13 @@ class PipelineRunner:
     def _wait_for_ready(self, target, requested_workers):
         """Preflight the backend the target names, waiting only when waiting helps.
 
-        A local llama-server may still be loading a model, so retrying the
-        probe pays off; a remote API has no cold start to wait through, so its
-        plan (a configuration check) is returned immediately.
+        A local server may still be loading a model, so retrying the probe pays
+        off; a remote API has no cold start to wait through, so its plan (a
+        configuration check) is returned immediately.
         """
         if target.mode != 'local':
             return plan_for_target(target, requested_workers)
-        return self._wait_for_server(target.api_url, requested_workers)
+        return self._wait_for_server(target, requested_workers)
 
     def run(
         self,

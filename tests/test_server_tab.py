@@ -280,9 +280,67 @@ def test_home_page_dual_server_controls_modes_and_port_banner(qt_app, tmp_path, 
         assert ":8081" in page._asr_status.text
         assert page._llm_stop_btn.isEnabled()
         assert page._asr_stop_btn.isEnabled()
+        # A running process keeps its port; editing it would point clients at
+        # a socket that is not listening.
+        assert not page._llm_port_spin.isEnabled()
+        assert not page._asr_port_spin.isEnabled()
         assert page._wf_cards["pipeline"][1].text() == "就緒"
         assert page._wf_cards["whisper"][1].text() == "就緒"
         assert page._wf_cards["subtitle"][1].text() == "就緒"
+    finally:
+        page.close()
+        page.deleteLater()
+        qt_app.processEvents()
+
+
+def test_home_page_backend_selectors_persist_and_hide_fields(qt_app, tmp_path):
+    cm = _make_config(tmp_path)
+    llm_model = tmp_path / "Qwen-7B.gguf"
+    asr_model = tmp_path / "Qwen3-ASR.gguf"
+    llm_model.write_bytes(b"l")
+    asr_model.write_bytes(b"a")
+    cm.set("asr_server.model_path", str(asr_model))
+
+    llm_svc = ManagedLLMService(
+        _make_fake_server(), _make_fake_models({"Qwen-7B": llm_model}), cm)
+    asr_svc = ManagedASRService(_make_fake_server(), cm)
+
+    page = HomePage(
+        config_manager=cm,
+        llm_service=llm_svc,
+        asr_service=asr_svc,
+        get_whisper_models=lambda _scan: [{"name": "ggml-large-v3", "size": "3 GB"}],
+    )
+    try:
+        page._poll_timer.stop()
+
+        page._on_llm_backend_changed("inferzero")
+        assert cm.get("server.backend") == "inferzero"
+        assert page._llm_backend_seg.value() == "inferzero"
+        assert "inferzero" in page._llm_engine_note.text()
+
+        page._on_asr_srv_backend_changed("inferzero")
+        assert cm.get("asr_server.backend") == "inferzero"
+        assert page._asr_mmproj_row.isHidden()
+        assert page._asr_device_box.isHidden()
+        assert page._asr_slots_spin.isEnabled()
+
+        # Empty value means "follow the LLM backend" again.
+        page._on_llm_backend_changed("llama_cpp")
+        page._on_asr_srv_backend_changed("")
+        assert cm.get("asr_server.backend") == ""
+        assert not page._asr_mmproj_row.isHidden()
+        assert not page._asr_slots_spin.isEnabled()
+
+        # While following, changing the LLM engine must update the ASR
+        # controls immediately instead of leaving the previous layout.
+        page._on_llm_backend_changed("inferzero")
+        assert page._asr_mmproj_row.isHidden()
+        assert page._asr_device_box.isHidden()
+        assert page._asr_slots_spin.isEnabled()
+        page._on_llm_backend_changed("llama_cpp")
+        assert not page._asr_mmproj_row.isHidden()
+        assert not page._asr_slots_spin.isEnabled()
     finally:
         page.close()
         page.deleteLater()

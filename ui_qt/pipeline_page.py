@@ -315,7 +315,7 @@ class PipelinePage(LogMixin, QWidget):
                         QMessageBox.warning(
                             self,
                             "連接埠衝突",
-                            "Qwen3-ASR API 與本地翻譯 llama-server 指向同一個連接埠。\n"
+                            "Qwen3-ASR API 與本地翻譯 LLM 伺服器指向同一個連接埠。\n"
                             "請將 ASR 伺服器改用不同連接埠（例如 8081），或將翻譯後端切換為遠端 API。",
                         )
                         return
@@ -342,7 +342,7 @@ class PipelinePage(LogMixin, QWidget):
         self._retry_failed_btn.setVisible(False)
 
         checking = (
-            "檢查本地 llama-server…"
+            "檢查本地 LLM 伺服器…"
             if current_mode(self._config) == MODE_LOCAL
             else "檢查遠端 LLM 連線…"
         )

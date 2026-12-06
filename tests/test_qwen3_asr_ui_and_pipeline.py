@@ -66,7 +66,10 @@ def test_whisper_and_settings_switch_to_qwen3_asr_api_and_snapshot_requests(
         assert tab._api_opts_info.isHidden()
 
         # Switch to Qwen3-ASR API without any whisper-cli or .bin model present.
+        # TXT output is the mode that may use the API; SRT always stays on
+        # whisper.cpp for accurate timing.
         settings._asr_backend_seg.set_value(BACKEND_QWEN3_ASR_API, emit=True)
+        tab._output_seg.set_value("txt")
         tab.refresh_state()
         assert cm.get("whisper.backend") == BACKEND_QWEN3_ASR_API
         assert tab._cli_opts_box.isHidden()

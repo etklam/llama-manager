@@ -210,6 +210,7 @@ class TranscriptionRunner:
         *,
         downloader: Optional[AudioDownloader] = None,
         skip_existing: bool = False,
+        output_format: str = "srt",
     ) -> TranscriptionBatchReport:
         """Download audio, transcribe it and publish a UTF-8 TXT per URL.
 
@@ -236,9 +237,11 @@ class TranscriptionRunner:
                     self._presenter.audio_downloaded(audio)
                     if self._cancellation.cancelled:
                         raise DownloadCancelled()
-                    srt_path = audio.with_suffix(".srt")
-                    if skip_existing and srt_path.is_file():
-                        self._presenter.log("INFO", f"Skipped (SRT exists): {audio.name}")
+                    suffix = ".txt" if output_format == "txt" else ".srt"
+                    output_path = audio.with_suffix(suffix)
+                    if skip_existing and output_path.is_file():
+                        self._presenter.log(
+                            "INFO", f"Skipped ({suffix.upper()} exists): {audio.name}")
                     else:
                         self._presenter.status(f"轉錄：{audio.name}")
                         result = self.transcribe_file(str(audio), build_request)
@@ -247,15 +250,21 @@ class TranscriptionRunner:
                         if result.srt_path is None:
                             failed += 1
                             continue
-                        srt_path = result.srt_path
-                    self._presenter.srt_generated(str(audio), srt_path)
-                    text = "\n".join(cue.text for cue in parse_srt_from_file(str(srt_path)))
-                    txt_path = srt_path.with_suffix(".txt")
-                    if not self._cancellation._commit(
-                        lambda: atomic_write_text(txt_path, text + "\n" if text else "")
-                    ):
-                        raise DownloadCancelled()
-                    self._presenter.log("SUCCESS", f"逐字稿：{txt_path}")
+                        output_path = result.srt_path
+                    self._presenter.srt_generated(str(audio), output_path)
+                    if output_format == "txt":
+                        # Already a plain transcript; nothing to derive.
+                        self._presenter.log("SUCCESS", f"逐字稿：{output_path}")
+                    else:
+                        text = "\n".join(
+                            cue.text for cue in parse_srt_from_file(str(output_path)))
+                        txt_path = output_path.with_suffix(".txt")
+                        if not self._cancellation._commit(
+                            lambda: atomic_write_text(
+                                txt_path, text + "\n" if text else "")
+                        ):
+                            raise DownloadCancelled()
+                        self._presenter.log("SUCCESS", f"逐字稿：{txt_path}")
                     completed += 1
                 except DownloadCancelled:
                     self._stop_requested = True

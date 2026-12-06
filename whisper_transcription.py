@@ -31,7 +31,7 @@ from qwen3_asr_adapter import (
     parse_silencedetect_output,
 )
 from utils.srt_parser import Cue, generate_srt_from_list, parse_srt_from_file
-from whisper_policy import ChunkPlan, decide
+from whisper_policy import ChunkPlan, chunk_window, decide
 
 
 @dataclass(frozen=True)
@@ -45,6 +45,9 @@ class TranscriptionRequest:
     chunk_long_audio: bool = False
     backend: str = BACKEND_WHISPER_CLI
     asr_api: Optional[AsrApiConfig] = None
+    # "srt" needs a timeline (whisper.cpp); "txt" is a plain transcript and can
+    # use the Qwen3-ASR API without producing subtitle cues.
+    output_format: str = "srt"
 
 
 @dataclass(frozen=True)
@@ -574,7 +577,8 @@ class WhisperTranscriber:
         emit = safe_emit
         source = Path(request.source)
         output_dir = Path(request.output_dir) if request.output_dir else source.parent
-        final_srt = output_dir / f"{source.stem}.srt"
+        output_format = "txt" if getattr(request, "output_format", "srt") == "txt" else "srt"
+        final_output = output_dir / f"{source.stem}.{output_format}"
         workspace: Optional[Path] = None
 
         stage = "preparing"
@@ -597,7 +601,7 @@ class WhisperTranscriber:
                 return Cancelled()
             emit(TranscriptionEvent(stage, "completed"))
 
-            candidate = workspace / "result.srt"
+            candidate = workspace / f"result.{output_format}"
             if request.backend == BACKEND_QWEN3_ASR_API:
                 stage = "probing"
                 emit(TranscriptionEvent(stage, "started"))
@@ -605,51 +609,65 @@ class WhisperTranscriber:
                 if cancellation.cancelled:
                     return Cancelled()
                 emit(TranscriptionEvent(stage, "completed"))
-                self._transcribe_via_api(
-                    prepared, duration, workspace, candidate,
-                    request, cancellation, emit)
-            elif request.chunk_long_audio:
-                stage = "probing"
-                emit(TranscriptionEvent(stage, "started"))
-                duration = self._media.duration_seconds(prepared, cancellation, emit)
-                if cancellation.cancelled:
-                    return Cancelled()
-                emit(TranscriptionEvent(stage, "completed"))
-                plan = decide(duration)
-                if plan.chunked:
-                    stage = "chunking"
-                    emit(TranscriptionEvent(stage, "started"))
-                    self._transcribe_chunks(
+                stage = "transcribing"
+                if output_format == "txt":
+                    # Plain transcript: no SRT, no silence segmentation.
+                    self._transcribe_via_api_text(
                         prepared, duration, workspace, candidate,
-                        request, plan, cancellation, emit)
+                        request, cancellation, emit)
+                else:
+                    self._transcribe_via_api(
+                        prepared, duration, workspace, candidate,
+                        request, cancellation, emit)
+            else:
+                # whisper.cpp always writes an SRT; TXT mode derives text from
+                # that committed cue stream and drops the timing.
+                srt_candidate = (workspace / "result.srt"
+                                 if output_format == "txt" else candidate)
+                if request.chunk_long_audio:
+                    stage = "probing"
+                    emit(TranscriptionEvent(stage, "started"))
+                    duration = self._media.duration_seconds(prepared, cancellation, emit)
                     if cancellation.cancelled:
                         return Cancelled()
                     emit(TranscriptionEvent(stage, "completed"))
+                    plan = decide(duration)
+                    if plan.chunked:
+                        stage = "chunking"
+                        emit(TranscriptionEvent(stage, "started"))
+                        self._transcribe_chunks(
+                            prepared, duration, workspace, srt_candidate,
+                            request, plan, cancellation, emit)
+                        if cancellation.cancelled:
+                            return Cancelled()
+                        emit(TranscriptionEvent(stage, "completed"))
+                    else:
+                        self._transcribe_one(
+                            prepared, srt_candidate, request, cancellation, emit)
                 else:
                     self._transcribe_one(
-                        prepared, candidate, request, cancellation, emit)
-            else:
-                self._transcribe_one(
-                    prepared, candidate, request, cancellation, emit)
+                        prepared, srt_candidate, request, cancellation, emit)
+                if output_format == "txt":
+                    self._write_text_from_srt(srt_candidate, candidate, emit)
 
             if cancellation.cancelled:
                 return Cancelled()
             if not candidate.exists():
                 missing_msg = (
-                    "ASR API produced no SRT"
+                    f"ASR API produced no {output_format.upper()}"
                     if request.backend == BACKEND_QWEN3_ASR_API
-                    else "whisper-cli produced no SRT"
+                    else f"whisper-cli produced no {output_format.upper()}"
                 )
                 return Failed(stage, missing_msg)
 
             stage = "committing"
             emit(TranscriptionEvent(stage, "started"))
             committed = cancellation._commit(
-                lambda: os.replace(candidate, final_srt))
+                lambda: os.replace(candidate, final_output))
             if not committed:
                 return Cancelled()
             emit(TranscriptionEvent(stage, "completed"))
-            return Completed(final_srt)
+            return Completed(final_output)
         except (_ProcessCancelled, TranscriptionCancelledError):
             return Cancelled()
         except _StageFailure as exc:
@@ -703,6 +721,92 @@ class WhisperTranscriber:
             raise _StageFailure("preparing", str(exc)) from exc
         cleanup = encoded if encoded != wav_path else None
         return encoded, cleanup
+
+    @staticmethod
+    def _write_text_from_srt(
+        srt_path: Path,
+        destination: Path,
+        emit: Callable[[TranscriptionEvent], None],
+    ) -> None:
+        if not srt_path.exists():
+            raise _StageFailure("transcribing", "whisper-cli produced no SRT")
+        cues = parse_srt_from_file(str(srt_path))
+        text = "\n".join(
+            clean_qwen_asr_text(cue.text)
+            for cue in cues
+            if cue.text.strip()
+        )
+        destination.write_text(text + ("\n" if text else ""), encoding="utf-8")
+
+    def _transcribe_via_api_text(
+        self,
+        prepared: Path,
+        duration: float,
+        workspace: Path,
+        candidate: Path,
+        request: TranscriptionRequest,
+        cancellation: CancellationToken,
+        emit: Callable[[TranscriptionEvent], None],
+    ) -> None:
+        """Plain-text transcription through the Qwen3-ASR API.
+
+        The endpoint only needs to return text. Long audio is cut into
+        ``chunk_seconds`` requests purely to bound memory/request size; no
+        silence detection or cue construction runs here.
+        """
+        api_cfg = request.asr_api
+        assert api_cfg is not None
+        adapter = self._get_api_adapter()
+        plan = decide(duration, chunk_seconds=api_cfg.chunk_seconds)
+        texts: List[str] = []
+        with adapter.open_session(api_cfg, cancellation) as client:
+            if not plan.chunked:
+                emit(TranscriptionEvent("transcribing", "started"))
+                upload_file, cleanup = self._prepare_upload_file(
+                    prepared, workspace / "upload.flac", api_cfg.upload_format,
+                    cancellation, emit,
+                )
+                try:
+                    texts.append(adapter.transcribe_plain_text(
+                        upload_file, request, cancellation, emit, client=client))
+                finally:
+                    if cleanup is not None:
+                        cleanup.unlink(missing_ok=True)
+                emit(TranscriptionEvent("transcribing", "completed"))
+            else:
+                for index in range(plan.chunk_count):
+                    if cancellation.cancelled:
+                        return
+                    start, chunk_duration = chunk_window(plan, duration, index)
+                    audio_path = workspace / f"chunk-{index:03d}.wav"
+                    emit(TranscriptionEvent(
+                        "chunking", "progress", current=index + 1,
+                        total=plan.chunk_count))
+                    self._media.render_chunk(
+                        prepared, start, chunk_duration, audio_path,
+                        cancellation, emit)
+                    if cancellation.cancelled:
+                        return
+                    upload_file, cleanup = self._prepare_upload_file(
+                        audio_path, workspace / f"chunk-{index:03d}.flac",
+                        api_cfg.upload_format, cancellation, emit,
+                    )
+                    emit(TranscriptionEvent(
+                        "transcribing", "started", current=index + 1,
+                        total=plan.chunk_count))
+                    try:
+                        texts.append(adapter.transcribe_plain_text(
+                            upload_file, request, cancellation, emit,
+                            client=client))
+                    finally:
+                        if cleanup is not None:
+                            cleanup.unlink(missing_ok=True)
+                        audio_path.unlink(missing_ok=True)
+                    emit(TranscriptionEvent(
+                        "transcribing", "completed", current=index + 1,
+                        total=plan.chunk_count))
+        combined = "\n".join(text.strip() for text in texts if text and text.strip())
+        candidate.write_text(combined + ("\n" if combined else ""), encoding="utf-8")
 
     def _transcribe_via_api(
         self,
@@ -767,8 +871,7 @@ class WhisperTranscriber:
                 for index in range(plan.chunk_count):
                     if cancellation.cancelled:
                         return
-                    start = index * plan.chunk_seconds
-                    chunk_duration = min(plan.chunk_seconds, duration - start)
+                    start, chunk_duration = chunk_window(plan, duration, index)
                     audio_path = workspace / f"chunk-{index:03d}.wav"
                     srt_path = workspace / f"chunk-{index:03d}.srt"
                     emit(TranscriptionEvent(
@@ -963,8 +1066,7 @@ class WhisperTranscriber:
         for index in range(plan.chunk_count):
             if cancellation.cancelled:
                 return
-            start = index * plan.chunk_seconds
-            chunk_duration = min(plan.chunk_seconds, duration - start)
+            start, chunk_duration = chunk_window(plan, duration, index)
             audio_path = workspace / f"chunk-{index:03d}.wav"
             srt_path = workspace / f"chunk-{index:03d}.srt"
             emit(TranscriptionEvent(

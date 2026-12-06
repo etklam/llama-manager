@@ -1,6 +1,6 @@
 # llama.cpp Manager
 
-桌面控制台，把本機 AI 影音與字幕工作整合成單一視窗：**啟動 `llama-server`、語音轉錄（`whisper.cpp` 或 `Qwen3-ASR` / OpenAI 相容 API）、字幕／全文翻譯（本地或遠端 API），以及漫畫 OCR／翻譯（Beta）。**
+桌面控制台，把本機 AI 影音與字幕工作整合成單一視窗：**啟動 `llama-server` 或 inferzero `serverz`、語音轉錄（`whisper.cpp` 或 `Qwen3-ASR` / OpenAI 相容 API）、字幕／全文翻譯（本地或遠端 API），以及漫畫 OCR／翻譯（Beta）。**
 
 > 日常操作步驟、進階設定與完整故障排除，請看 **[使用手冊（USAGE.md）](USAGE.md)**。
 
@@ -28,8 +28,20 @@
 | --- | --- | --- | --- |
 | **語音轉錄** | **`whisper.cpp`（本機 CLI，預設）** | `whisper-cli` + GGML `.bin` + `ffmpeg` | 本機離線轉錄；支援 30 分鐘分段防重複 |
 | **語音轉錄** | **`Qwen3-ASR / OpenAI 相容 API`** | 相容 `/v1/audio/transcriptions` 端點 + `ffmpeg` | 支援 Vulkan `llama-server`（GGUF+`--mmproj`）、`qwen3-asr.cpp`、`qwen-asr-serve`；無時間軸端點自動走 FFmpeg 靜音切段 |
-| **字幕翻譯** | **本地 `llama-server`** | `llama-server` + 文字 `.gguf` | 啟動前自動探測 `/props` 槽數並夾住並發數 |
+| **字幕翻譯** | **本地 llama.cpp / inferzero** | `llama-server` 或 `serverz` + 文字 `.gguf` | 每台機器在「主頁 → 本機引擎」擇一；啟動前探測 `/props` 槽數並夾住並發數 |
 | **字幕翻譯** | **遠端 OpenAI 相容 API** | Base URL + 模型 + 環境變數／Session Key | 無需啟動本地伺服器；API Key 絕不寫入設定檔 |
+
+### 本機引擎與輸出格式路由
+
+| 用途 | 引擎 | 說明 |
+| --- | --- | --- |
+| **SRT 字幕**（需要準確時間軸） | **whisper.cpp** | 影片轉錄一律用 `whisper-cli`，時間軸最準 |
+| **TXT 逐字稿**（不需要時間軸） | **Qwen3-ASR API** | Intel 機可用 inferzero `serverz`；AMD 機用 llama.cpp Vulkan；只回文字、不產 SRT |
+| **字幕翻譯** | **llama.cpp 或 inferzero** | 依機器手動選擇；inferzero 僅支援 Intel GPU 與特定模型家族 |
+
+- inferzero 是 Intel Level Zero 引擎，**不支援 AMD／NVIDIA／macOS**；它對未知參數會直接退出，因此本程式只送它支援的旗標。
+- 140T 這類 Intel 機器：LLM 翻譯用 inferzero；SRT 仍用 whisper.cpp；TXT 用 inferzero 的 Qwen3-ASR。
+- 若 inferzero 不支援某個 GGUF，可切回 llama.cpp Vulkan，不需改架構。
 
 ---
 
@@ -74,6 +86,7 @@ uv pip install -r requirements.txt
 | 工具 | 建議取得來源 | Windows 版本建議與用途 |
 | --- | --- | --- |
 | **`llama-server`** | [llama.cpp Releases](https://github.com/ggml-org/llama.cpp/releases) | **Intel iGPU／AMD GPU** 選 `llama-b*-bin-win-vulkan-x64.zip`；NVIDIA 選 `cuda`；純 CPU 選 `cpu`（在 Releases 頁搜尋 `vulkan` 最快，解壓後保留全部 DLL） |
+| **`inferzero`（`serverz`）** | [inferzero Releases](https://github.com/rizagp/inferzero/releases) | **Intel Core Ultra iGPU 專用**（Level Zero）；解壓後在「引擎與設定」選 `bin\serverz.exe`。僅 Windows 11 64-bit 與 Ubuntu 24.04+，不支援 AMD／NVIDIA／macOS；模型限 Qwen3.5/3.6/3.8、Gemma 4、DeepSeek-V4.1 Flash 等 |
 | **`whisper-cli`** | [whisper.cpp Releases](https://github.com/ggml-org/whisper.cpp/releases) | 僅 `whisper.cpp` 轉錄需要。官方 Windows 發行版只有 CPU（`whisper-blas-bin-x64.zip`）與 CUDA；Intel／AMD GPU 如需加速可選用下方自行編譯或改用 Qwen3-ASR Vulkan |
 | **`ffmpeg` / `ffprobe`** | [FFmpeg 下載頁](https://ffmpeg.org/download.html) / [BtbN builds](https://github.com/BtbN/FFmpeg-Builds/releases) | 所有語音轉錄、長音訊與靜音分段都需要；可加入 PATH 或於介面指定完整路徑 |
 
@@ -239,7 +252,7 @@ python packaging/build.py --zip        # 打包當前 OS 的 PyInstaller onedir 
 主要架構模組：
 
 - `ui_qt/` / `ui_tokens.py` / `ui_helpers.py`：PySide6 六工作區框架、OKLCH 主題引擎、共用元件與統一 `log_bus` / `run_bus`
-- `server_service.py` / `server_controller.py`：雙模型伺服器（LLM + 本地 ASR）管理、用途 preset 與系統資源遙測
+- `server_backend.py` / `server_service.py` / `server_controller.py`：本機引擎能力表（llama.cpp / inferzero）、雙模型伺服器（LLM + 本地 ASR）管理、用途 preset 與系統資源遙測
 - `translation_runner.py` / `pipeline_runner.py` / `transcription_runner.py`：與 GUI 解耦的執行引擎與 `RunSnapshot` / `CommitGate`
 - `whisper_transcription.py` / `whisper_policy.py`：轉錄生命週期、分段策略與 FFmpeg 整合
 - `asr_target.py` / `qwen3_asr_adapter.py`：Qwen3-ASR / OpenAI 相容端點設定、探測與靜音分段整合

@@ -42,7 +42,8 @@ class PreflightPlan:
     note: Optional[str] = None
 
 
-def run_preflight(api_url: str, requested_workers: int) -> PreflightPlan:
+def run_preflight(api_url: str, requested_workers: int,
+                  backend: Optional[str] = None) -> PreflightPlan:
     """Probe the server and decide the workers for one translation run.
 
     Never raises: probe_server already turns transport failures into data,
@@ -56,7 +57,7 @@ def run_preflight(api_url: str, requested_workers: int) -> PreflightPlan:
             reachable=False,
             workers=requested_workers,
             info=info,
-            note=unreachable_message(api_url, info),
+            note=unreachable_message(api_url, info, backend=backend),
         )
 
     workers, clamp_note = clamp_workers(requested_workers, info)
@@ -80,7 +81,8 @@ def plan_for_target(target: LLMTarget, requested_workers: int) -> PreflightPlan:
     """
     if target.mode == MODE_REMOTE:
         return _plan_remote(target, requested_workers)
-    return run_preflight(target.api_url, requested_workers)
+    return run_preflight(target.api_url, requested_workers,
+                         backend=getattr(target, 'backend', None))
 
 
 def _plan_remote(target: LLMTarget, requested_workers: int) -> PreflightPlan:

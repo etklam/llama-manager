@@ -180,6 +180,54 @@ class TestWorkerClamping:
         assert translator_cls.call_args[0][0]["max_workers"] == 3
 
 
+class TestColdStartAndPortMismatch:
+    def test_stop_during_cold_start_wait_is_not_an_error(self):
+        presenter = Mock()
+        runner = TranslationRunner(presenter=presenter)
+        runner._run_batch = Mock()
+        runner._stop_requested = True
+        server = Mock()
+        server.running = True
+        server.port = 8080
+        plan = _plan(
+            reachable=False,
+            note="llama-server 未回應",
+            info=ServerInfo(reachable=False, error="ConnectError", retryable=True),
+        )
+
+        with patch("translation_runner.plan_for_target", return_value=plan):
+            runner._preflight_and_translate(
+                _snapshot_for(_config_for()), server)
+
+        presenter.aborted.assert_not_called()
+        presenter.done.assert_called_once_with(1, True, 0)
+        runner._run_batch.assert_not_called()
+
+    def test_port_mismatch_fails_fast_with_a_clear_note(self):
+        presenter = Mock()
+        runner = TranslationRunner(presenter=presenter)
+        runner._run_batch = Mock()
+        server = Mock()
+        server.running = True
+        server.port = 9090
+        plan = _plan(
+            reachable=False,
+            note="connect refused",
+            info=ServerInfo(reachable=False, error="ConnectError", retryable=True),
+        )
+
+        with patch("translation_runner.plan_for_target", return_value=plan), \
+             patch("translation_runner.time.sleep") as sleep:
+            runner._preflight_and_translate(
+                _snapshot_for(_config_for()), server)
+
+        sleep.assert_not_called()
+        presenter.aborted.assert_called_once()
+        note = presenter.aborted.call_args.args[1]
+        assert "9090" in note
+        assert "8080" in note
+
+
 class TestWorkerSyncFromConfig:
     def test_slider_follows_preset_written_to_config(self):
         from PySide6.QtWidgets import QApplication
@@ -192,6 +240,18 @@ class TestWorkerSyncFromConfig:
             page.on_surface_shown()
             assert page._workers_slider.value() == 1
             assert page._workers_lbl.text() == "1"
+        finally:
+            page.deleteLater()
+
+    def test_custom_max_tokens_is_not_silently_reset(self):
+        from PySide6.QtWidgets import QApplication
+        from ui_qt.subtitle_page import SubtitlePage
+
+        _app = QApplication.instance() or QApplication([])
+        cfg = FakeConfig({"ui.max_tokens": 20000})
+        page = SubtitlePage(cfg, lambda: 8080, lambda: "m")
+        try:
+            assert page._tokens_combo.currentData() == 20000
         finally:
             page.deleteLater()
 

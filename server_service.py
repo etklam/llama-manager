@@ -20,7 +20,17 @@ from typing import Any, Callable, Dict, Optional, Tuple
 import psutil
 
 from asr_target import BACKEND_QWEN3_ASR_API, normalize_asr_base_url
+from app_paths import executable_name
 from config_helpers import set_config_values
+from server_backend import (
+    BACKEND_INFERZERO,
+    BACKEND_LLAMA_CPP,
+    InferzeroOptions,
+    current_asr_local_backend,
+    current_server_backend,
+    display_name,
+    get_backend_spec,
+)
 from ui_helpers import CHANNEL_ASR_SERVER, CHANNEL_SERVER, log_bus
 
 
@@ -116,6 +126,17 @@ def _connect_host(bind_host: str) -> str:
     return host
 
 
+def _resolve_backend_executable(config, tools, backend: str) -> Path:
+    """Resolve the executable for one local backend (configured, bundled, PATH)."""
+    spec = get_backend_spec(backend)
+    configured = str(config.get(spec.exe_config_key, "") or "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    if tools is not None:
+        return tools.resolve(spec.tool_name)
+    return Path(executable_name(spec.exe_name))
+
+
 def _sample_process(server) -> Tuple[Optional[float], Optional[float], int]:
     """Return ``(cpu_percent, rss_gb, num_threads)`` for a running ServerController."""
     proc_obj = getattr(server, "_process", None)
@@ -145,6 +166,7 @@ class ManagedLLMService:
         self.tools = tool_manager
         self.log_channel = log_channel
         self.active_model_name: Optional[str] = None
+        self.active_backend: Optional[str] = None
 
     @property
     def running(self) -> bool:
@@ -164,10 +186,28 @@ class ManagedLLMService:
         if preset_key not in PRESETS:
             raise KeyError(f"Unknown preset: {preset_key}")
         values = PRESETS[preset_key]
+        backend = current_server_backend(self.config)
+        label = PRESET_LABELS.get(preset_key, preset_key)
+        if backend == BACKEND_INFERZERO:
+            # inferzero has no KV-cache or FlashAttention switches; the preset
+            # still states context size and slots, and those are what matter.
+            slots = max(1, min(8, int(values["parallel"])))
+            updates = {
+                "server.context_size": values["context_size"],
+                "server.parallel": slots,
+                "ui.max_workers": slots,
+            }
+            set_config_values(self.config, updates)
+            log_bus.emit(
+                "INFO",
+                f"已套用{label} (inferzero): ctx={values['context_size']}, "
+                f"slots={slots}, 翻譯 workers={slots}",
+                self.log_channel,
+            )
+            return {"context_size": values["context_size"], "parallel": slots}
         updates = {f"server.{k}": v for k, v in values.items()}
         updates["ui.max_workers"] = values["parallel"]
         set_config_values(self.config, updates)
-        label = PRESET_LABELS.get(preset_key, preset_key)
         log_bus.emit(
             "INFO",
             f"已套用{label}: ctx={values['context_size']}, "
@@ -178,18 +218,24 @@ class ManagedLLMService:
         )
         return dict(values)
 
-    def sync_executable(self) -> None:
-        """Apply configured llama-server path if server is stopped."""
+    def sync_executable(self) -> Optional[str]:
+        """Apply the selected backend and its executable while stopped.
+
+        Returns the backend that was applied, so a caller about to start the
+        process uses the same engine its executable was resolved for even if
+        the config is edited concurrently.
+        """
         if self.server.running:
-            return
+            return None
+        backend = current_server_backend(self.config)
+        set_backend = getattr(self.server, "set_backend", None)
+        if callable(set_backend):
+            set_backend(backend)
         setter = getattr(self.server, "set_executable", None)
         if not callable(setter):
-            return
-        configured = str(self.config.get("paths.server_exe", "") or "").strip()
-        if configured:
-            setter(Path(configured).expanduser())
-        elif self.tools is not None:
-            setter(self.tools.resolve("llama-server"))
+            return backend
+        setter(_resolve_backend_executable(self.config, self.tools, backend))
+        return backend
 
     def start_or_switch(self, model_name: str, port: Optional[int] = None,
                         *, other_running_port: Optional[int] = None) -> str:
@@ -207,7 +253,10 @@ class ManagedLLMService:
                 f"LLM 連接埠 {effective_port} 已被本地 ASR 伺服器佔用，請改用不同連接埠。"
             )
 
-        if self.server.running and self.active_model_name == model_name and self.server.port == effective_port:
+        backend = current_server_backend(self.config)
+        if (self.server.running and self.active_model_name == model_name
+                and self.active_backend == backend
+                and self.server.port == effective_port):
             return "already_running"
 
         if self.server.running:
@@ -217,8 +266,10 @@ class ManagedLLMService:
             gc.collect()
             log_bus.emit("SUCCESS", "舊 LLM 伺服器已停止並釋放記憶體", self.log_channel)
 
-        self.sync_executable()
-
+        # sync_executable resolves the engine and its binary in one pass;
+        # using its return value keeps the argv contract and the executable
+        # on the same engine even if the config is edited during shutdown.
+        backend = self.sync_executable() or current_server_backend(self.config)
         host = str(self.config.get("server.host", "127.0.0.1") or "127.0.0.1")
         gpu_layers = int(self.config.get("server.gpu_layers", 99))
         context_size = int(self.config.get("server.context_size", 16384))
@@ -235,11 +286,14 @@ class ManagedLLMService:
         dflash_device = str(self.config.get("server.dflash_device", "Vulkan0") or "Vulkan0")
         mmproj_path = str(self.config.get("server.mmproj_path", "") or "")
 
-        if dflash_enabled and not flash_attn:
+        if backend == BACKEND_LLAMA_CPP and dflash_enabled and not flash_attn:
             log_bus.emit("WARNING", "DFlash 需要 flash-attn，已自動啟用 --flash-attn on", self.log_channel)
 
-        self.config.set("server.port", effective_port)
-        log_bus.emit("INFO", f"啟動 LLM 伺服器：{model_name} (:{effective_port})", self.log_channel)
+        log_bus.emit(
+            "INFO",
+            f"啟動 LLM 伺服器（{display_name(backend)}）：{model_name} (:{effective_port})",
+            self.log_channel,
+        )
 
         self.server.start(
             model_path=model_path,
@@ -259,8 +313,21 @@ class ManagedLLMService:
             dflash_gpu_layers=dflash_gpu_layers,
             dflash_device=dflash_device,
             mmproj_path=mmproj_path,
+            backend=backend,
+            alias=model_name,
+            inferzero_options=(
+                InferzeroOptions.from_config(self.config)
+                if backend == BACKEND_INFERZERO else None
+            ),
         )
+        # Persist the port only after the process started: a failed start must
+        # not leave the config pointing at a port nothing is listening on.
+        try:
+            self.config.set("server.port", effective_port)
+        except OSError as error:
+            log_bus.emit("WARNING", f"無法寫入設定檔：{error}", self.log_channel)
         self.active_model_name = model_name
+        self.active_backend = backend
         self.config.set("ui.last_model", model_name)
         log_bus.emit(
             "SUCCESS",
@@ -272,21 +339,30 @@ class ManagedLLMService:
     def stop(self) -> bool:
         if not self.server.running:
             self.active_model_name = None
+            self.active_backend = None
             return True
         self.server.stop()
         self.active_model_name = None
+        self.active_backend = None
         log_bus.emit("SUCCESS", "LLM 伺服器已停止", self.log_channel)
         return True
 
     def force_stop(self) -> None:
         self.server.force_stop()
         self.active_model_name = None
+        self.active_backend = None
 
     def check_alive(self) -> bool:
         """Detect unexpected process exit and clear stale active state."""
         if self.active_model_name is not None and not self.server.running:
+            backend = self.active_backend or current_server_backend(self.config)
             self.active_model_name = None
-            log_bus.emit("ERROR", "llama-server (LLM) 已意外結束；已重設伺服器狀態。", self.log_channel)
+            self.active_backend = None
+            log_bus.emit(
+                "ERROR",
+                f"{display_name(backend)} (LLM) 已意外結束；已重設伺服器狀態。",
+                self.log_channel,
+            )
             return False
         return True
 
@@ -305,6 +381,7 @@ class ManagedASRService:
         self.log_channel = log_channel
         self.active_model_name: Optional[str] = None
         self.active_model_path: Optional[str] = None
+        self.active_backend: Optional[str] = None
 
     @property
     def running(self) -> bool:
@@ -319,17 +396,23 @@ class ManagedASRService:
         p = port if port is not None else (self.server.port or self.config.get("asr_server.port", 8081))
         return f"http://{host}:{p}/v1"
 
-    def sync_executable(self) -> None:
+    def sync_executable(self) -> Optional[str]:
+        """Apply the ASR backend and executable while stopped.
+
+        Returns the backend that was applied, for the same reason as the LLM
+        service: engine and binary must come from one consistent read.
+        """
         if self.server.running:
-            return
+            return None
+        backend = current_asr_local_backend(self.config)
+        set_backend = getattr(self.server, "set_backend", None)
+        if callable(set_backend):
+            set_backend(backend)
         setter = getattr(self.server, "set_executable", None)
         if not callable(setter):
-            return
-        configured = str(self.config.get("paths.server_exe", "") or "").strip()
-        if configured:
-            setter(Path(configured).expanduser())
-        elif self.tools is not None:
-            setter(self.tools.resolve("llama-server"))
+            return backend
+        setter(_resolve_backend_executable(self.config, self.tools, backend))
+        return backend
 
     def start(
         self,
@@ -344,6 +427,7 @@ class ManagedASRService:
         batch_size: Optional[int] = None,
         flash_attn: Optional[bool] = None,
         model_alias: Optional[str] = None,
+        asr_slots: Optional[int] = None,
         other_running_port: Optional[int] = None,
     ) -> str:
         """Start or restart the local ASR llama-server and sync ``whisper.qwen3_asr``."""
@@ -363,18 +447,20 @@ class ManagedASRService:
         eff_alias = str(
             model_alias if model_alias is not None else self.config.get("asr_server.model_alias", "qwen3-asr") or "qwen3-asr"
         ).strip() or "qwen3-asr"
+        try:
+            requested_slots = int(
+                asr_slots if asr_slots is not None
+                else self.config.get("asr_server.asr_slots", 1)
+            )
+        except (TypeError, ValueError):
+            requested_slots = 1
+        eff_slots = max(1, min(4, requested_slots))
 
         if not eff_model:
             raise ValueError("請先選擇 ASR GGUF 模型檔案。")
         model_file = Path(eff_model).expanduser()
         if not model_file.is_file():
             raise FileNotFoundError(f"找不到 ASR 模型檔案：{model_file}")
-
-        if eff_mmproj:
-            mmproj_file = Path(eff_mmproj).expanduser()
-            if not mmproj_file.is_file():
-                raise FileNotFoundError(f"找不到 ASR mmproj 檔案：{mmproj_file}")
-            eff_mmproj = str(mmproj_file)
 
         if other_running_port is not None and eff_port == int(other_running_port):
             raise ValueError(
@@ -386,51 +472,79 @@ class ManagedASRService:
             self.stop()
             gc.collect()
 
-        self.sync_executable()
+        # sync_executable resolves the ASR engine and binary in one pass.
+        backend = self.sync_executable() or current_asr_local_backend(self.config)
+        if backend == BACKEND_LLAMA_CPP and eff_mmproj:
+            mmproj_file = Path(eff_mmproj).expanduser()
+            if not mmproj_file.is_file():
+                raise FileNotFoundError(f"找不到 ASR mmproj 檔案：{mmproj_file}")
+            eff_mmproj = str(mmproj_file)
 
         endpoint = normalize_asr_base_url(f"http://{_connect_host(eff_host)}:{eff_port}/v1")
-        set_config_values(
-            self.config,
-            {
-                "asr_server.model_path": str(model_file),
-                "asr_server.mmproj_path": eff_mmproj,
-                "asr_server.port": eff_port,
-                "asr_server.host": eff_host,
-                "asr_server.device": eff_device,
-                "asr_server.gpu_layers": eff_ngl,
-                "asr_server.context_size": eff_ctx,
-                "asr_server.batch_size": eff_bsz,
-                "asr_server.flash_attn": eff_fa,
-                "asr_server.model_alias": eff_alias,
-                "asr_server.mode": "local_server",
-                "whisper.backend": BACKEND_QWEN3_ASR_API,
-                "whisper.qwen3_asr.base_url": endpoint,
-                "whisper.qwen3_asr.model": eff_alias,
-            },
-        )
 
         log_bus.emit(
             "INFO",
-            f"啟動 ASR 伺服器：{model_file.name} (:{eff_port}, device={eff_device or 'default'})",
+            f"啟動 ASR 伺服器（{display_name(backend)}）：{model_file.name} "
+            f"(:{eff_port}, device={eff_device or 'default'})",
             self.log_channel,
         )
-        self.server.start(
-            model_path=str(model_file),
-            port=eff_port,
-            host=eff_host,
-            gpu_layers=eff_ngl,
-            context_size=eff_ctx,
-            batch_size=eff_bsz,
-            parallel=1,
-            flash_attn=eff_fa,
-            cont_batching=True,
-            cache_type_k=None,
-            cache_type_v=None,
-            mmproj_path=eff_mmproj,
-            device=eff_device,
-        )
+        if backend == BACKEND_INFERZERO:
+            extra = self.config.get("asr_server.inferzero_extra_args", [])
+            if not isinstance(extra, (list, tuple)):
+                extra = []
+            # Speech-only process; the mmproj is found beside the ASR GGUF.
+            self.server.start_asr(
+                model_path=str(model_file),
+                port=eff_port,
+                host=eff_host,
+                backend=backend,
+                asr_slots=eff_slots,
+                extra_args=tuple(str(item) for item in extra if str(item).strip()),
+            )
+        else:
+            self.server.start(
+                model_path=str(model_file),
+                port=eff_port,
+                host=eff_host,
+                gpu_layers=eff_ngl,
+                context_size=eff_ctx,
+                batch_size=eff_bsz,
+                parallel=1,
+                flash_attn=eff_fa,
+                cont_batching=True,
+                cache_type_k=None,
+                cache_type_v=None,
+                mmproj_path=eff_mmproj,
+                device=eff_device,
+            )
+        # Persist the endpoint only after the process is up: a failed start
+        # must not repoint the Whisper/Pipeline ASR config at a dead server.
+        try:
+            set_config_values(
+                self.config,
+                {
+                    "asr_server.model_path": str(model_file),
+                    "asr_server.mmproj_path": eff_mmproj,
+                    "asr_server.port": eff_port,
+                    "asr_server.host": eff_host,
+                    "asr_server.device": eff_device,
+                    "asr_server.gpu_layers": eff_ngl,
+                    "asr_server.context_size": eff_ctx,
+                    "asr_server.batch_size": eff_bsz,
+                    "asr_server.flash_attn": eff_fa,
+                    "asr_server.model_alias": eff_alias,
+                    "asr_server.asr_slots": eff_slots,
+                    "asr_server.mode": "local_server",
+                    "whisper.backend": BACKEND_QWEN3_ASR_API,
+                    "whisper.qwen3_asr.base_url": endpoint,
+                    "whisper.qwen3_asr.model": eff_alias,
+                },
+            )
+        except OSError as error:
+            log_bus.emit("WARNING", f"無法寫入設定檔：{error}", self.log_channel)
         self.active_model_name = eff_alias
         self.active_model_path = str(model_file)
+        self.active_backend = backend
         log_bus.emit("SUCCESS", f"ASR 伺服器已啟動於 {endpoint}", self.log_channel)
         return "started"
 
@@ -438,10 +552,12 @@ class ManagedASRService:
         if not self.server.running:
             self.active_model_name = None
             self.active_model_path = None
+            self.active_backend = None
             return True
         self.server.stop()
         self.active_model_name = None
         self.active_model_path = None
+        self.active_backend = None
         log_bus.emit("SUCCESS", "ASR 伺服器已停止", self.log_channel)
         return True
 
@@ -449,12 +565,19 @@ class ManagedASRService:
         self.server.force_stop()
         self.active_model_name = None
         self.active_model_path = None
+        self.active_backend = None
 
     def check_alive(self) -> bool:
         if self.active_model_name is not None and not self.server.running:
+            backend = self.active_backend or current_asr_local_backend(self.config)
             self.active_model_name = None
             self.active_model_path = None
-            log_bus.emit("ERROR", "llama-server (ASR) 已意外結束；已重設 ASR 伺服器狀態。", self.log_channel)
+            self.active_backend = None
+            log_bus.emit(
+                "ERROR",
+                f"{display_name(backend)} (ASR) 已意外結束；已重設 ASR 伺服器狀態。",
+                self.log_channel,
+            )
             return False
         return True
 

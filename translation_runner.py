@@ -9,10 +9,12 @@ from __future__ import annotations
 import threading
 import time
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Optional
+from urllib.parse import urlsplit
 
+from server_backend import backend_ready_timeout
 from translation.local_llm_translator import LocalLLMTranslator
 from translation.preflight import plan_for_target
 from translation.transport import FatalProviderError, ProviderUnavailableError
@@ -23,6 +25,9 @@ from utils.srt_parser import (
     parse_srt_from_file,
     read_text_auto,
 )
+
+
+READY_POLL_SECONDS = 1.0
 
 
 @dataclass(frozen=True)
@@ -83,6 +88,14 @@ def format_eta(seconds: float) -> str:
     return f"{m:02d}:{s:02d}"
 
 
+def _target_port(target) -> Optional[int]:
+    """The port named by a local target's ``api_url``, if it has one."""
+    try:
+        return urlsplit(target.api_url).port
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
 class TranslationRunner:
     """Runs a frozen :class:`RunSnapshot` through preflight and file translation."""
 
@@ -125,16 +138,74 @@ class TranslationRunner:
         local = snapshot.config["target"].mode == "local"
         try:
             with local_server.lease("subtitle") if local_server and local else nullcontext():
-                self._preflight_and_translate(snapshot)
+                self._preflight_and_translate(snapshot, local_server)
         except Exception as error:
             self._presenter.log("ERROR", str(error))
             self._presenter.aborted(snapshot.run_id, str(error))
         finally:
             self._running = False
 
-    def _preflight_and_translate(self, snapshot: RunSnapshot) -> None:
+    def _local_plan(self, target, workers: int, local_server):
+        """Probe the managed local server, waiting through a cold start.
+
+        llama-server/model loading can outlast the UI's "started" state: the
+        process is alive but not listening yet. A single probe would abort the
+        run immediately, so a local managed server is polled until it answers
+        (or the backend-specific budget runs out / the process exits). Without
+        a managed controller, the probe runs once and the result stands.
+        """
+        if target.mode != "local" or local_server is None:
+            return plan_for_target(target, workers)
+        if not local_server.running:
+            return plan_for_target(target, workers)
+
+        # A running controller cannot be listening on a different port than
+        # the one this run targets (the port spin is disabled while running,
+        # but an old config may still disagree). Waiting for it would spin
+        # until the backend timeout and then report a misleading failure.
+        running_port = getattr(local_server, "port", None)
+        target_port = _target_port(target)
+        if (running_port is not None and target_port is not None
+                and running_port != target_port):
+            plan = plan_for_target(target, workers)
+            if not plan.reachable:
+                plan = replace(
+                    plan,
+                    note=(
+                        f"LLM 伺服器正在連接埠 {running_port} 執行，但設定為 "
+                        f"{target_port}；請停止後以新連接埠重新啟動。"
+                    ),
+                )
+            return plan
+
+        deadline = time.monotonic() + backend_ready_timeout(
+            getattr(target, "backend", None))
+        plan = plan_for_target(target, workers)
+        while (not plan.reachable and plan.info.retryable
+               and not self._stop_requested and local_server.running):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            self._presenter.log(
+                "INFO",
+                f"等待 {target.name} 模型載入（剩餘 {remaining:.0f} 秒）…",
+            )
+            time.sleep(min(READY_POLL_SECONDS, remaining))
+            plan = plan_for_target(target, workers)
+        return plan
+
+    def _preflight_and_translate(self, snapshot: RunSnapshot,
+                                 local_server=None) -> None:
         config = snapshot.config
-        plan = plan_for_target(config["target"], config["max_workers"])
+        plan = self._local_plan(
+            config["target"], config["max_workers"], local_server)
+        if self._stop_requested:
+            # The wait loop ends on Stop before the server answers; that is a
+            # user cancellation, not a connection failure. Report it as such
+            # so the UI does not show an "LLM not ready" error.
+            self._presenter.log("WARNING", "Translation stopped by user")
+            self._presenter.done(snapshot.run_id, True, 0)
+            return
         if not plan.reachable:
             message = plan.note or "no response"
             self._presenter.log("ERROR", message)

@@ -43,6 +43,16 @@ from llm_target import (
     set_mode,
 )
 from manga.runtime import inspect_runtime
+from server_backend import (
+    ASR_BACKEND_FOLLOW,
+    BACKEND_INFERZERO,
+    BACKEND_LLAMA_CPP,
+    current_asr_local_backend,
+    current_server_backend,
+    display_name,
+    set_asr_local_backend,
+    set_server_backend,
+)
 from server_service import (
     ManagedASRService,
     ManagedLLMService,
@@ -242,6 +252,23 @@ class HomePage(QWidget):
         status_row.addWidget(self._llm_endpoint_btn)
         ll.addLayout(status_row)
 
+        engine_row = QHBoxLayout()
+        engine_row.setSpacing(6)
+        engine_row.addWidget(role_label("本機引擎", "muted"))
+        self._llm_backend_seg = SegmentedControl(
+            (
+                (BACKEND_LLAMA_CPP, "llama.cpp"),
+                (BACKEND_INFERZERO, "inferzero"),
+            ),
+            initial=current_server_backend(self._config),
+            parent=local_w,
+        )
+        self._llm_backend_seg.value_changed.connect(self._on_llm_backend_changed)
+        engine_row.addWidget(self._llm_backend_seg, 1)
+        ll.addLayout(engine_row)
+        self._llm_engine_note = role_label("", "micro", True)
+        ll.addWidget(self._llm_engine_note)
+
         model_row = QHBoxLayout()
         model_row.setSpacing(6)
         model_row.addWidget(role_label("GGUF 模型", "muted"))
@@ -377,6 +404,25 @@ class HomePage(QWidget):
         status_row.addWidget(self._asr_endpoint_btn)
         al.addLayout(status_row)
 
+        srv_row = QHBoxLayout()
+        srv_row.setSpacing(6)
+        srv_row.addWidget(role_label("ASR 引擎", "muted"))
+        self._asr_srv_backend_seg = SegmentedControl(
+            (
+                (ASR_BACKEND_FOLLOW, "跟隨 LLM"),
+                (BACKEND_LLAMA_CPP, "llama.cpp"),
+                (BACKEND_INFERZERO, "inferzero"),
+            ),
+            initial=str(self._config.get("asr_server.backend", "") or ""),
+            parent=asr_local,
+        )
+        self._asr_srv_backend_seg.value_changed.connect(
+            self._on_asr_srv_backend_changed)
+        srv_row.addWidget(self._asr_srv_backend_seg, 1)
+        al.addLayout(srv_row)
+        self._asr_engine_note = role_label("", "micro", True)
+        al.addWidget(self._asr_engine_note)
+
         m_row = QHBoxLayout()
         m_row.setSpacing(6)
         m_row.addWidget(role_label("ASR GGUF", "muted"))
@@ -391,7 +437,9 @@ class HomePage(QWidget):
         m_row.addWidget(m_browse)
         al.addLayout(m_row)
 
-        mm_row = QHBoxLayout()
+        self._asr_mmproj_row = QWidget(asr_local)
+        mm_row = QHBoxLayout(self._asr_mmproj_row)
+        mm_row.setContentsMargins(0, 0, 0, 0)
         mm_row.setSpacing(6)
         mm_row.addWidget(role_label("mmproj", "muted"))
         self._asr_mmproj_edit = QLineEdit(asr_local)
@@ -403,21 +451,26 @@ class HomePage(QWidget):
         mm_browse.setProperty("variant", "ghost")
         mm_browse.clicked.connect(self._browse_asr_mmproj)
         mm_row.addWidget(mm_browse)
-        al.addLayout(mm_row)
+        al.addWidget(self._asr_mmproj_row)
 
         dev_port_row = QHBoxLayout()
         dev_port_row.setSpacing(6)
-        dev_port_row.addWidget(role_label("裝置", "muted"))
-        self._asr_device_combo = QComboBox(asr_local)
+        self._asr_device_box = QWidget(asr_local)
+        db = QHBoxLayout(self._asr_device_box)
+        db.setContentsMargins(0, 0, 0, 0)
+        db.setSpacing(6)
+        db.addWidget(role_label("裝置", "muted"))
+        self._asr_device_combo = QComboBox(self._asr_device_box)
         self._asr_device_combo.setEditable(True)
         self._asr_device_combo.setProperty("mono", True)
         self._asr_device_combo.addItems(["Vulkan0", "Vulkan1", "CPU"])
         self._asr_device_combo.currentTextChanged.connect(self._save_asr_fields)
-        dev_port_row.addWidget(self._asr_device_combo, 1)
-        detect_btn = QPushButton("偵測", asr_local)
+        db.addWidget(self._asr_device_combo, 1)
+        detect_btn = QPushButton("偵測", self._asr_device_box)
         detect_btn.setProperty("variant", "ghost")
         detect_btn.clicked.connect(self._discover_devices)
-        dev_port_row.addWidget(detect_btn)
+        db.addWidget(detect_btn)
+        dev_port_row.addWidget(self._asr_device_box, 1)
         dev_port_row.addWidget(role_label("Port", "muted"))
         self._asr_port_spin = QSpinBox(asr_local)
         self._asr_port_spin.setRange(1, 65535)
@@ -425,6 +478,16 @@ class HomePage(QWidget):
         self._asr_port_spin.valueChanged.connect(self._on_ports_edited)
         dev_port_row.addWidget(self._asr_port_spin)
         al.addLayout(dev_port_row)
+
+        slots_row = QHBoxLayout()
+        slots_row.setSpacing(6)
+        slots_row.addWidget(role_label("ASR slots", "muted"))
+        self._asr_slots_spin = QSpinBox(asr_local)
+        self._asr_slots_spin.setRange(1, 4)
+        self._asr_slots_spin.valueChanged.connect(self._save_asr_fields)
+        slots_row.addWidget(self._asr_slots_spin)
+        slots_row.addStretch(1)
+        al.addLayout(slots_row)
 
         self._asr_port_banner = InlineBanner("warn", "")
         self._asr_port_banner.setVisible(False)
@@ -558,6 +621,19 @@ class HomePage(QWidget):
         self._llm_mode_seg.set_value(mode)
         self._llm_stack.setCurrentIndex(0 if mode == MODE_LOCAL else 1)
 
+        backend = current_server_backend(self._config)
+        self._llm_backend_seg.set_value(backend)
+        # Switching engines mid-start/mid-stop races the old process's argv
+        # contract; the selector comes back when the action finishes.
+        self._llm_backend_seg.setEnabled(not self._llm_busy)
+        if backend == BACKEND_INFERZERO:
+            self._llm_engine_note.setText(
+                "inferzero：僅 Intel GPU；支援 Qwen3.5/3.6/3.8、Gemma 4、"
+                "DeepSeek-V4.1 Flash 等模型；KV 快取與 FlashAttention 不適用。")
+        else:
+            self._llm_engine_note.setText(
+                "llama.cpp Vulkan：通用 GGUF；支援 KV 快取、FlashAttention 與 DFlash。")
+
         port = int(self._config.get("server.port", 8080))
         self._llm_port_spin.blockSignals(True)
         self._llm_port_spin.setValue(port)
@@ -591,14 +667,36 @@ class HomePage(QWidget):
         self._remote_profile_combo.blockSignals(False)
 
         running = self._llm.running
+        # The process keeps its port until it is restarted; editing the port
+        # while it runs would point translation at a socket nothing listens on.
+        self._llm_port_spin.setEnabled(not running and not self._llm_busy)
         selected_model = self._llm_model_combo.currentText()
         if running:
-            self._llm_status.set("ok", f"執行中  :{self._llm.port}  {self._llm.active_model_name or ''}")
-            if selected_model and selected_model != self._llm.active_model_name:
+            active_backend = self._llm.active_backend or backend
+            status_text = (
+                f"執行中  :{self._llm.port}  "
+                f"{self._llm.active_model_name or ''} · {display_name(active_backend)}"
+            )
+            backend_differs = active_backend != backend
+            if backend_differs:
+                self._llm_status.set(
+                    "warn",
+                    f"{status_text}（切換引擎需重啟）",
+                )
+            else:
+                self._llm_status.set("ok", status_text)
+            can_restart = bool(
+                selected_model
+                and (selected_model != self._llm.active_model_name
+                     or backend_differs)
+            )
+            if backend_differs:
+                self._llm_start_btn.setText("套用引擎並重啟")
+            elif selected_model and selected_model != self._llm.active_model_name:
                 self._llm_start_btn.setText("切換模型")
             else:
                 self._llm_start_btn.setText("執行中")
-            self._llm_start_btn.setEnabled(not self._llm_busy and bool(selected_model and selected_model != self._llm.active_model_name))
+            self._llm_start_btn.setEnabled(not self._llm_busy and can_restart)
             self._llm_stop_btn.setEnabled(not self._llm_busy)
         else:
             self._llm_status.set("idle", "未啟動")
@@ -615,6 +713,28 @@ class HomePage(QWidget):
             {"local_server": 0, "external_api": 1, "whisper_cli": 2}.get(ui_mode, 0)
         )
 
+        selected_backend = str(self._config.get("asr_server.backend", "") or "")
+        self._asr_srv_backend_seg.set_value(selected_backend)
+        effective_backend = current_asr_local_backend(self._config)
+        is_inferzero = effective_backend == BACKEND_INFERZERO
+        try:
+            slots = int(self._config.get("asr_server.asr_slots", 1))
+        except (TypeError, ValueError):
+            slots = 1
+        self._asr_slots_spin.blockSignals(True)
+        self._asr_slots_spin.setValue(max(1, min(4, slots)))
+        self._asr_slots_spin.blockSignals(False)
+        self._asr_slots_spin.setEnabled(is_inferzero)
+        self._asr_mmproj_row.setVisible(not is_inferzero)
+        self._asr_device_box.setVisible(not is_inferzero)
+        if is_inferzero:
+            self._asr_engine_note.setText(
+                "inferzero：mmproj 會自動找同目錄檔案；ASR slots 1–4；"
+                "不需要 Vulkan 裝置。")
+        else:
+            self._asr_engine_note.setText(
+                "llama.cpp：需要 mmproj，並指定 Vulkan 裝置。")
+
         self._asr_model_edit.setText(str(self._config.get("asr_server.model_path", "") or ""))
         self._asr_mmproj_edit.setText(str(self._config.get("asr_server.mmproj_path", "") or ""))
         device = str(self._config.get("asr_server.device", "Vulkan0") or "Vulkan0")
@@ -629,8 +749,15 @@ class HomePage(QWidget):
         self._asr_endpoint_btn.setText(self._asr.endpoint_url(port))
 
         running = self._asr.running
+        self._asr_srv_backend_seg.setEnabled(not self._asr_busy)
+        self._asr_port_spin.setEnabled(not running and not self._asr_busy)
         if running:
-            self._asr_status.set("ok", f"執行中  :{self._asr.port}  {self._asr.active_model_name or 'qwen3-asr'}")
+            active_backend = self._asr.active_backend or effective_backend
+            self._asr_status.set(
+                "ok",
+                f"執行中  :{self._asr.port}  "
+                f"{self._asr.active_model_name or 'qwen3-asr'} · {display_name(active_backend)}",
+            )
             self._asr_start_btn.setText("套用並重啟 ASR")
             self._asr_stop_btn.setEnabled(not self._asr_busy)
         else:
@@ -690,6 +817,17 @@ class HomePage(QWidget):
             repolish(badge)
 
     # ------------------------------------------------------------ LLM actions
+    def _on_llm_backend_changed(self, backend: str) -> None:
+        if self._loading:
+            return
+        set_server_backend(self._config, backend)
+        self._sync_llm_ui()
+        # ASR may follow the LLM engine; its controls must not stay on the
+        # previous engine's layout after the LLM selector changes.
+        self._sync_asr_ui()
+        self._refresh_workflow_badges()
+        self.server_state_changed.emit()
+
     def _on_llm_mode_changed(self, mode: str) -> None:
         if self._loading:
             return
@@ -806,6 +944,14 @@ class HomePage(QWidget):
             QMessageBox.warning(self, "LLM 伺服器錯誤", err)
 
     # ------------------------------------------------------------ ASR actions
+    def _on_asr_srv_backend_changed(self, backend: str) -> None:
+        if self._loading:
+            return
+        set_asr_local_backend(self._config, backend)
+        self._sync_asr_ui()
+        self._refresh_workflow_badges()
+        self.server_state_changed.emit()
+
     def _on_asr_mode_changed(self, mode: str) -> None:
         if self._loading:
             return
@@ -825,7 +971,8 @@ class HomePage(QWidget):
         )
         if path:
             self._asr_model_edit.setText(path)
-            if not self._asr_mmproj_edit.text().strip():
+            if (current_asr_local_backend(self._config) != BACKEND_INFERZERO
+                    and not self._asr_mmproj_edit.text().strip()):
                 suggested = suggest_mmproj_for_model(path)
                 if suggested:
                     self._asr_mmproj_edit.setText(suggested)
@@ -847,13 +994,19 @@ class HomePage(QWidget):
     def _save_asr_fields(self) -> None:
         if self._loading:
             return
+        set_asr_local_backend(self._config, self._asr_srv_backend_seg.value())
+        self._config.set("asr_server.asr_slots", int(self._asr_slots_spin.value()))
         self._config.set("asr_server.model_path", self._asr_model_edit.text().strip())
         self._config.set("asr_server.mmproj_path", self._asr_mmproj_edit.text().strip())
         self._config.set("asr_server.device", self._asr_device_combo.currentText().strip())
         self._config.set("asr_server.port", self._asr_port_spin.value())
 
     def _discover_devices(self) -> None:
-        exe = str(self._llm.server.executable)
+        if current_asr_local_backend(self._config) == BACKEND_INFERZERO:
+            self._asr_status.set("idle", "inferzero 不使用 Vulkan 裝置")
+            return
+        self._asr.sync_executable()
+        exe = str(self._asr.server.executable)
         self._asr_status.set("busy", "偵測 Vulkan 裝置中…")
 
         def work():
@@ -941,7 +1094,10 @@ class HomePage(QWidget):
         self._ext_probe_status.set("busy", "測試連線中…")
 
         def work():
-            ok, models, msg = probe_asr_endpoint(cfg)
+            try:
+                ok, models, msg = probe_asr_endpoint(cfg)
+            except Exception as exc:
+                ok, models, msg = False, [], f"測試失敗：{type(exc).__name__}: {exc}"
             self._sig_asr_probe_done.emit(ok, models, msg)
 
         threading.Thread(target=work, daemon=True).start()

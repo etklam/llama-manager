@@ -66,4 +66,6 @@ def default_tool_paths(data_dir: Path, *, platform: Optional[str] = None) -> dic
         "model_dir": data_dir / "models" / "llm",
         "whisper_model_dir": data_dir / "models" / "whisper",
         "server_exe": runtime_dir / executable_name("llama-server", platform=platform),
+        "inferzero_exe": (data_dir / "tools" / "inferzero" / "bin"
+                          / executable_name("serverz", platform=platform)),
     }

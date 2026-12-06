@@ -604,6 +604,8 @@ class FileQueueWidget(QFrame):
         return self.model.add_directory(directory)
 
     def remove(self, filepath: str) -> bool:
+        if self._locked:
+            return False
         self._statuses.pop(filepath, None)
         return self.model.remove(filepath)
 
@@ -618,6 +620,10 @@ class FileQueueWidget(QFrame):
             btn.setEnabled(not locked)
         if self._dir_btn is not None:
             self._dir_btn.setEnabled(not locked)
+        # Per-row buttons are built from the lock state, so they must be
+        # rebuilt when it changes (otherwise a locked queue still shows
+        # "移除", and an unlocked one hides "重試").
+        self._refresh_tree()
 
     def set_item_status(
         self,

@@ -160,7 +160,32 @@ preset 會同步「字幕翻譯」的 Workers 到相同 slot 數。實際 worker
 
 ---
 
+### 4.1b 雙本機引擎：llama.cpp 與 inferzero
+
+本程式同時支援兩種本機引擎，**每台機器在「主頁 → 本機 LLM」手動選一次**：
+
+| 引擎 | 適用 | 設定 |
+| --- | --- | --- |
+| **llama.cpp（Vulkan）** | AMD／NVIDIA／Intel 都可；通用 GGUF | 設定 `llama-server` 路徑；支援 KV 快取、FlashAttention、DFlash |
+| **inferzero（`serverz`）** | **僅 Intel GPU**（Level Zero）；模型限 Qwen3.5/3.6/3.8、Gemma 4、DeepSeek-V4.1 Flash 等 | 設定 `serverz.exe` 路徑；可調 `--gpus`、`--fit`、`--budget`、`--fast`、`--npu`、expert/prefix cache |
+
+- 兩者使用相同連接埠設定（LLM `8080`、ASR `8081`）。
+- inferzero 只接受自己的旗標；本程式不會把 `-ngl`、`--flash-attn`、KV 快取等 llama.cpp 參數送給它。
+- inferzero 不支援的 GGUF 會明確失敗；此時把引擎切回 llama.cpp 即可。
+- 切換引擎需要重新啟動 LLM 伺服器；主頁會顯示提示。
+- ASR 引擎預設跟隨 LLM 引擎，也可在「主頁 → 本機 ASR」單獨覆寫。
+
+---
+
 ### 4.2 只做語音轉錄
+
+**先選輸出格式**（「轉錄選項 → 輸出格式」）：
+
+| 輸出格式 | 使用的引擎 | 結果 |
+| --- | --- | --- |
+| **SRT（需時間軸）** | **whisper.cpp** | 精確字幕時間；不使用 Qwen3-ASR API |
+| **TXT（逐字稿）** | Qwen3-ASR API（inferzero 或 llama.cpp） | 只輸出純文字 `.txt`；不產 SRT、不做靜音切段 |
+| TXT 但 Qwen3-ASR 未設定 | whisper.cpp | 內部仍產生 SRT，只輸出 `.txt` |
 
 1. 到「語音轉錄」。
 2. 在「轉錄後端與設定」選擇 **轉錄引擎**，兩者共用下方的 **FFmpeg／ffprobe**（留空代表 PATH）與 **語言**（日文選 `ja - Japanese`；`auto` 交由模型自動偵測）：

@@ -19,6 +19,7 @@ from whisper_transcription import (
 )
 from whisper_policy import (
     CHUNK_SECONDS,
+    chunk_window,
     chunking_enabled,
     chunking_label,
     decide,
@@ -397,6 +398,22 @@ class TestChunkingPolicy:
                 assert last >= 5.0
             else:
                 assert plan.chunk_count == 1
+
+    def test_last_window_reaches_the_end_of_the_media(self):
+        # Merging a short final chunk must extend the previous window, not
+        # drop the tail: 3601s -> two chunks, the second is 1801s long.
+        duration = 3601.0
+        plan = decide(duration)
+        assert plan.chunk_count == 2
+        start, length = chunk_window(plan, duration, plan.chunk_count - 1)
+        assert start == plan.chunk_seconds
+        assert start + length == duration
+
+    def test_non_final_window_keeps_the_plan_size(self):
+        plan = decide(3601.0)
+        start, length = chunk_window(plan, 3601.0, 0)
+        assert start == 0
+        assert length == plan.chunk_seconds
 
     def test_chunk_size_and_count_come_from_the_plan(self):
         plan = decide(3600.0)
