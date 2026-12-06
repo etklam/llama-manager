@@ -47,6 +47,10 @@ DEFAULT_CONFIG = {
         'dflash_gpu_layers': 'all',
         'dflash_device': 'Vulkan0',
         'mmproj_path': '',
+        # Translation requests ask the local model to answer without a
+        # reasoning block. Qwen3.5/Gemma 4 think by default, which costs
+        # hundreds of tokens before the first translated line.
+        'disable_thinking': False,
         # inferzero-only switches. llama.cpp ignores them.
         'inferzero': {
             'gpus': 1,
@@ -404,6 +408,11 @@ class ConfigManager:
             if server_config.get('backend', DEFAULT_BACKEND) not in SERVER_BACKENDS:
                 errors.append(
                     f"'server.backend' must be one of {', '.join(SERVER_BACKENDS)}")
+            if 'disable_thinking' in server_config and not isinstance(
+                    server_config['disable_thinking'], bool):
+                errors.append(
+                    "'server.disable_thinking' must be a boolean, got "
+                    f"{type(server_config['disable_thinking']).__name__}")
             inf = server_config.get('inferzero', {})
             if not isinstance(inf, dict):
                 errors.append("'server.inferzero' must be an object")

@@ -52,6 +52,7 @@ class OpenAIClient:
         redact_errors: bool = False,
         trust_env: Optional[bool] = None,
         analysis_controls: bool = True,
+        disable_thinking: bool = False,
     ):
         """
         Initialize the OpenAI client adapter.
@@ -76,6 +77,9 @@ class OpenAIClient:
                 llama.cpp-specific controls (``chat_template_kwargs`` and a
                 strict JSON schema). Remote OpenAI-compatible providers often
                 reject them; local llama-server builds understand them.
+            disable_thinking: Ask a local model's chat template for no
+                reasoning block. Qwen3.5/Gemma 4 otherwise spend hundreds of
+                tokens thinking before the first translated line.
         """
         self.redact_errors = redact_errors
         self.api_url = api_url
@@ -85,6 +89,7 @@ class OpenAIClient:
         self.timeout = timeout
         self.trust_env = trust_env
         self.analysis_controls = analysis_controls
+        self.disable_thinking = disable_thinking
         self.cancel_check = cancel_check
         self.stats = TransportStats()
         self._sleep = sleep_fn or time.sleep
@@ -285,6 +290,7 @@ class OpenAIClient:
                 max_tokens=max_tokens,
                 temperature=temperature,
                 allow_empty_length=True,
+                include_thinking_control=False,
             )
 
     def _request_completion(
@@ -296,6 +302,7 @@ class OpenAIClient:
         allow_empty_length: bool,
         extra_body: Optional[Dict] = None,
         response_format: Optional[Dict] = None,
+        include_thinking_control: bool = True,
     ) -> CompletionResult:
         kwargs = {
             'model': model,
@@ -304,6 +311,16 @@ class OpenAIClient:
             'frequency_penalty': 0,
             'messages': messages,
         }
+        if self.disable_thinking and include_thinking_control:
+            # Merge instead of replacing: analysis callers already send
+            # chat_template_kwargs for their own controls. The analysis
+            # retry opts out so a server that rejected the field is not
+            # handed it again on the fallback request.
+            merged = dict(extra_body or {})
+            template_kwargs = dict(merged.get('chat_template_kwargs') or {})
+            template_kwargs.setdefault('enable_thinking', False)
+            merged['chat_template_kwargs'] = template_kwargs
+            extra_body = merged
         if extra_body is not None:
             kwargs['extra_body'] = extra_body
         if response_format is not None:

@@ -156,6 +156,39 @@ class TestOpenAIClientComplete:
         assert call_args.kwargs['temperature'] == 0.5
         assert 'messages' in call_args.kwargs
 
+    @patch('translation.openai_client.OpenAI')
+    def test_complete_keeps_model_thinking_by_default(self, mock_openai):
+        sdk = mock_openai.return_value
+        sdk.chat.completions.create.return_value = MagicMock(choices=[MagicMock(
+            message=MagicMock(content='ok'), finish_reason='stop',
+        )])
+
+        OpenAIClient('http://localhost:8080/v1', 'm').complete(
+            messages=[{'role': 'user', 'content': 'hi'}],
+            model='m', max_tokens=32, temperature=0.2,
+        )
+
+        request = sdk.chat.completions.create.call_args.kwargs
+        assert 'extra_body' not in request
+
+    @patch('translation.openai_client.OpenAI')
+    def test_complete_can_disable_model_thinking(self, mock_openai):
+        sdk = mock_openai.return_value
+        sdk.chat.completions.create.return_value = MagicMock(choices=[MagicMock(
+            message=MagicMock(content='ok'), finish_reason='stop',
+        )])
+
+        OpenAIClient(
+            'http://localhost:8080/v1', 'm', disable_thinking=True,
+        ).complete(
+            messages=[{'role': 'user', 'content': 'hi'}],
+            model='m', max_tokens=32, temperature=0.2,
+        )
+
+        request = sdk.chat.completions.create.call_args.kwargs
+        assert request['extra_body'] == {
+            'chat_template_kwargs': {'enable_thinking': False}}
+
     @patch('translation.openai_client.time')
     @patch('translation.openai_client.OpenAI')
     def test_complete_with_retry_on_error(self, mock_openai, mock_time):
@@ -471,6 +504,33 @@ class TestAnalysisCompletion:
         ]
 
         result = OpenAIClient('http://localhost:8080/v1', 'm').complete_analysis(
+            messages=[{'role': 'user', 'content': 'Analyze'}],
+            model='m', max_tokens=768, temperature=0.2,
+            response_schema={'type': 'object'},
+        )
+
+        assert result.content == '{"summary":"x"}'
+        assert sdk.chat.completions.create.call_count == 2
+        retry = sdk.chat.completions.create.call_args_list[-1].kwargs
+        assert 'extra_body' not in retry
+        assert 'response_format' not in retry
+
+    @patch('translation.openai_client.OpenAI')
+    def test_rejected_analysis_controls_retry_also_drops_disable_thinking(
+            self, mock_openai):
+        # With disable_thinking on, the fallback must not re-add the very
+        # chat_template_kwargs field the server just rejected.
+        sdk = mock_openai.return_value
+        sdk.chat.completions.create.side_effect = [
+            FatalProviderError('BadRequestError (status 400): unrecognized field'),
+            MagicMock(choices=[MagicMock(
+                message=MagicMock(content='{"summary":"x"}'), finish_reason='stop',
+            )]),
+        ]
+
+        result = OpenAIClient(
+            'http://localhost:8080/v1', 'm', disable_thinking=True,
+        ).complete_analysis(
             messages=[{'role': 'user', 'content': 'Analyze'}],
             model='m', max_tokens=768, temperature=0.2,
             response_schema={'type': 'object'},

@@ -307,6 +307,8 @@ llama-server.exe -m Qwen3-ASR-1.7B-Q8_0.gguf --mmproj Qwen3-ASR-1.7B-mmproj.gguf
 | 快速模式 | 開 | 只輸出 `translation`；關閉則要求 `step1` 直譯與 `step2` 意譯 |
 | 翻譯模式 | 標準翻譯 | 標準或全文理解 |
 
+另在「引擎與設定 → LLM 與遠端 API → 本機 LLM 伺服器」有 **「翻譯時停用 thinking（推理）」** 勾選。開啟後本機翻譯 request 會傳 `chat_template_kwargs.enable_thinking=false`，Qwen3.5／Gemma 4 等預設會先思考的模型可因此省下數百個 reasoning tokens；只影響本機翻譯請求，毋須重啟 LLM 伺服器（遠端 profile 不會送出此欄位）。
+
 開始翻譯時，檔案清單、語言、覆寫選項、模型／端點與生成設定會凍結成該輪的 Run Snapshot。執行中改設定只影響下一輪。
 
 #### 來源語言

@@ -32,7 +32,7 @@ class TestBuildTranslationConfigDefaults:
         cfg = build_translation_config(cm, local_target())
         for key in ("api_url", "model", "api_key", "proxy", "max_tokens",
                     "temperature", "batch_size", "max_workers", "single_step",
-                    "context_mode", "context_size"):
+                    "disable_thinking", "context_mode", "context_size"):
             assert key in cfg
 
     def test_default_values(self, cm):
@@ -54,6 +54,18 @@ class TestBuildTranslationConfigDefaults:
         cfg = build_translation_config(cm, local_target())
         assert cfg["api_key"] == ''
         assert cfg["proxy"] is None
+
+    def test_thinking_is_kept_by_default(self, cm):
+        assert build_translation_config(cm, local_target())["disable_thinking"] is False
+
+    def test_local_thinking_can_be_disabled(self, cm):
+        cm.set("server.disable_thinking", True)
+        assert build_translation_config(cm, local_target())["disable_thinking"] is True
+
+    def test_remote_target_never_sends_template_controls(self, cm):
+        # Remote OpenAI-compatible providers reject chat_template_kwargs.
+        cm.set("server.disable_thinking", True)
+        assert build_translation_config(cm, remote_target())["disable_thinking"] is False
 
     def test_remote_target_spreads_endpoint_fields(self, cm):
         cfg = build_translation_config(

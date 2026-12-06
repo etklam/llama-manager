@@ -158,6 +158,10 @@ class LocalLLMTranslator:
             self.max_tokens = DEFAULT_MAX_TOKENS
 
         self.single_step = bool(config['single_step'])
+        # Local reasoning models (Qwen3.5, Gemma 4) spend hundreds of tokens
+        # thinking before the first YAML line unless the template is told not
+        # to; build_translation_config only enables this for a local target.
+        self.disable_thinking = bool(config.get('disable_thinking', False))
         self.max_workers = max(1, int(config['max_workers']))
         self.context_mode = config.get('context_mode', 'none')
         if self.context_mode not in ('none', 'story'):
@@ -242,6 +246,7 @@ class LocalLLMTranslator:
                 # chat_template_kwargs/strict json_schema are llama.cpp
                 # controls; remote OpenAI-compatible providers may reject them.
                 analysis_controls=local,
+                disable_thinking=self.disable_thinking and local,
             )
 
         return self._openai_client

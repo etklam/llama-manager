@@ -666,6 +666,16 @@ class SettingsPage(QWidget):
         self._inferzero_card.body_layout.addLayout(ig)
         vl.addWidget(self._inferzero_card)
 
+        # Backend-agnostic: both llama-server and serverz understand
+        # chat_template_kwargs.enable_thinking, and Qwen3.5/Gemma 4 otherwise
+        # burn hundreds of tokens on reasoning before translating anything.
+        self._disable_thinking_check = QCheckBox(
+            "翻譯時停用 thinking（推理）— 快很多，但不會先分析文意", local_card)
+        self._disable_thinking_check.setToolTip(
+            "只影響本機翻譯請求，毋須重啟 LLM 伺服器。\n"
+            "Qwen3.5 / Gemma 4 預設會先思考；停用後直接輸出 YAML。")
+        local_card.body_layout.addWidget(self._disable_thinking_check)
+
         srow = QHBoxLayout()
         srow.addStretch(1)
         save_llm_btn = QPushButton("儲存本地伺服器參數", local_card)
@@ -1006,6 +1016,8 @@ class SettingsPage(QWidget):
                     "\n".join(str(item) for item in extra))
             else:
                 self._inf_extra_edit.setPlainText("")
+            self._disable_thinking_check.setChecked(
+                bool(self._config.get("server.disable_thinking", False)))
             self._apply_llm_backend_visibility(backend)
             self.remote_profiles_widget.reload()
 
@@ -1204,6 +1216,8 @@ class SettingsPage(QWidget):
                 "server.dflash_model_path": self._dflash_path_edit.text().strip(),
                 "server.dflash_n_max": self._dflash_nmax_spin.value(),
                 "server.mmproj_path": self._srv_mmproj_edit.text().strip(),
+                "server.disable_thinking": bool(
+                    self._disable_thinking_check.isChecked()),
                 "ui.max_workers": self._srv_parallel_spin.value(),
             },
         )

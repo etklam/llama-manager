@@ -51,6 +51,10 @@ def build_translation_config(config_manager, target):
         'batch_size': setting('ui.batch_size', 15),
         'max_workers': target.max_workers,
         'single_step': setting('ui.single_step', True),
+        # Only a local llama-server/serverz understands chat_template_kwargs;
+        # a remote provider may reject the field.
+        'disable_thinking': bool(setting('server.disable_thinking', False))
+                            and getattr(target, 'mode', 'local') == 'local',
         'context_mode': context_mode_from_label(
             setting('ui.context_mode', 'none')
         ),

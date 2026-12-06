@@ -18,6 +18,7 @@
     "dflash_gpu_layers": "all",
     "dflash_device": "Vulkan0",
     "mmproj_path": "",
+    "disable_thinking": false,
     "inferzero": {
       "gpus": 1,
       "fit": "auto",
