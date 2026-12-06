@@ -11,6 +11,7 @@ command this project launched before inferzero support existed.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 
@@ -296,6 +297,25 @@ def _number(value: float) -> str:
     return str(int(value)) if float(value).is_integer() else f"{value:g}"
 
 
+def _inferzero_kernel_args(executable: Any, extra_args: Iterable[str] = ()) -> List[str]:
+    """Point ``serverz`` at the package's ``zero/kernels`` when it ships beside it.
+
+    serverz resolves its kernel sources relative to the current directory
+    (``zero/kernels``), which is not the package root when the desktop app
+    launches it from elsewhere.  A release unpacked as
+    ``<package>/bin/serverz.exe`` keeps them in ``<package>/zero/kernels``, so
+    both commands pass that explicitly.  A user-supplied ``--kernels`` wins.
+    """
+    args = [str(item) for item in extra_args]
+    if any(arg == "--kernels" or arg.startswith("--kernels=") for arg in args):
+        return []
+    executable_path = Path(str(executable))
+    if executable_path.parent == Path("."):
+        return []
+    kernels = executable_path.parent.parent / "zero" / "kernels"
+    return ["--kernels", str(kernels)] if kernels.is_dir() else []
+
+
 def build_llm_command(executable: Any, backend: str, params: LLMCommandParams) -> List[str]:
     """Build the chat-server argv for ``backend``.
 
@@ -340,6 +360,8 @@ def build_llm_command(executable: Any, backend: str, params: LLMCommandParams) -
             cmd += ["--no-prefix-cache"]
         elif options.prefix_cache_gb > 0:
             cmd += ["--prefix-cache-gb", _number(options.prefix_cache_gb)]
+        cmd += _inferzero_kernel_args(
+            exe, [*options.extra_args, *params.extra_args])
         cmd += list(options.extra_args)
         cmd += list(params.extra_args)
         return cmd
@@ -399,6 +421,7 @@ def build_asr_command(executable: Any, backend: str, params: ASRCommandParams) -
             "--asr-slots", str(slots),
             "--whisper", "off",
             "--no-webui",
+            *_inferzero_kernel_args(exe, params.extra_args),
             *params.extra_args,
         ]
 

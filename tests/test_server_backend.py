@@ -207,6 +207,35 @@ class TestInferzeroCommand:
                 asr_slots=9))
         assert cmd[cmd.index("--asr-slots") + 1] == "4"
 
+    @staticmethod
+    def _packaged_exe(tmp_path):
+        package = tmp_path / "inferzero"
+        (package / "bin").mkdir(parents=True)
+        kernels = package / "zero" / "kernels"
+        kernels.mkdir(parents=True)
+        return package / "bin" / "serverz.exe", kernels
+
+    def test_llm_finds_packaged_kernels_from_any_cwd(self, tmp_path):
+        exe, kernels = self._packaged_exe(tmp_path)
+        cmd = build_llm_command(exe, BACKEND_INFERZERO, _llm_params())
+        assert cmd[cmd.index("--kernels") + 1] == str(kernels)
+
+    def test_asr_finds_packaged_kernels_from_any_cwd(self, tmp_path):
+        exe, kernels = self._packaged_exe(tmp_path)
+        cmd = build_asr_command(
+            exe, BACKEND_INFERZERO,
+            ASRCommandParams(
+                model_path="/m.gguf", port=8081, host="127.0.0.1"))
+        assert cmd[cmd.index("--kernels") + 1] == str(kernels)
+
+    def test_user_kernels_argument_is_not_duplicated(self, tmp_path):
+        exe, _ = self._packaged_exe(tmp_path)
+        options = InferzeroOptions(extra_args=("--kernels", "D:/my/kernels"))
+        cmd = build_llm_command(
+            exe, BACKEND_INFERZERO, _llm_params(inferzero=options))
+        assert cmd.count("--kernels") == 1
+        assert cmd[cmd.index("--kernels") + 1] == "D:/my/kernels"
+
 
 class TestParseProps:
     def test_inferzero_ready(self):
